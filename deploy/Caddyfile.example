@@ -1,0 +1,73 @@
+# Caddyfile for self-hosted redocker v2
+#
+# Copy this file to deploy/Caddyfile and adjust for your domain:
+#   cp deploy/Caddyfile.example deploy/Caddyfile
+#
+# Required environment variables (passed ONLY to the caddy container by
+# deploy/docker-compose.yml -- never REDOCKER_MASTER_KEY):
+#   REDOCKER_BASE_DOMAIN  e.g. docker.mirror.example.com
+#   CF_API_TOKEN          Cloudflare API token with Zone -> DNS -> Edit
+#                         permission for the base domain's zone
+#
+# TLS: Caddy obtains certificates automatically via the ACME DNS-01 challenge,
+# which is required for wildcard certificates (*.REDOCKER_BASE_DOMAIN).
+# DNS-01 needs a Caddy binary built with the DNS provider plugin; the official
+# `caddy:2` image does NOT include one. deploy/Caddyfile.Dockerfile builds it
+# with `github.com/caddy-dns/cloudflare` (Aliyun DNS is documented below).
+#
+# --- Aliyun DNS alternative -------------------------------------------------
+# Rebuild deploy/Caddyfile.Dockerfile with:
+#   --with github.com/caddy-dns/alidns
+# then replace each `tls { ... }` block below with something like:
+#   tls {
+#       dns alidns {
+#           access_key_id {env.ALIYUN_ACCESS_KEY_ID}
+#           access_key_secret {env.ALIYUN_ACCESS_KEY_SECRET}
+#       }
+#   }
+# and pass those two variables to the caddy service instead of CF_API_TOKEN.
+# ---------------------------------------------------------------------------
+
+# Apex domain: pull-through registry (docker pull <domain>/...).
+# admin subdomain: Admin Web UI & API.
+{$REDOCKER_BASE_DOMAIN}, admin.{$REDOCKER_BASE_DOMAIN} {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+
+	reverse_proxy redocker:8787 {
+		# Disable response buffering: flush every write immediately so image
+		# layers and streaming/SSE responses pass through with low latency.
+		flush_interval -1
+
+		# Preserve the original host (redocker routes on Host) and the client
+		# protocol / address for the backend's X-Forwarded-* handling.
+		# Overwriting X-Forwarded-For with the real peer prevents spoofing.
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+
+		# Request bodies are streamed straight to the backend by default.
+		# Deliberately do NOT set request_buffers or response_buffers here:
+		# buffering large uploads or streaming responses would break streaming
+		# and could exhaust memory.
+	}
+}
+
+# Wildcard subdomains: registry mirror & passthrough hosts
+# (e.g. ghcr.<domain>, quay.<domain>, or any registry host label routed by
+# redocker). The explicit admin.<domain> site above takes precedence over
+# this wildcard for that hostname.
+*.{$REDOCKER_BASE_DOMAIN} {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+
+	reverse_proxy redocker:8787 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		# Keep request/response streaming: no request_buffers/response_buffers.
+	}
+}
