@@ -15,6 +15,12 @@ export function readEnv(source = process.env) {
     BLOB_MODE: source.BLOB_MODE,
     EXTRA_REGISTRIES: source.EXTRA_REGISTRIES,
     EXTRA_SUBDOMAINS: source.EXTRA_SUBDOMAINS,
+    BASE_DOMAIN: source.BASE_DOMAIN,
+    AUTH_MODE: source.AUTH_MODE,
+    PROXY_AUTH_SECRET: source.PROXY_AUTH_SECRET,
+    PROXY_TOKEN: source.PROXY_TOKEN,
+    PROXY_USERS: source.PROXY_USERS,
+    ALLOW_AUTH_REDIRECT: source.ALLOW_AUTH_REDIRECT,
   };
 }
 

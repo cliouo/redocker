@@ -6,9 +6,11 @@
   "description": "Docker Hub pull-through mirror on Vercel Edge",
   "scripts": {
     "dev": "node local-server.js",
+    "build:vercel-core": "bash scripts/build-assets.sh --vercel-only",
     "test:flow": "bash test/v2-flow.sh",
     "test:redirect": "node test/redirect-mode.test.mjs",
     "test:multi": "node test/multi-registry.test.mjs",
-    "test:unit": "node test/redirect-mode.test.mjs && node test/multi-registry.test.mjs"
+    "test:vercel-auth": "node --test test/vercel-auth.test.mjs",
+    "test:unit": "node test/redirect-mode.test.mjs && node test/multi-registry.test.mjs && node --test test/vercel-auth.test.mjs"
   }
 }
