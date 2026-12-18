@@ -678,9 +678,13 @@ fn upstream_cred_to_json(c : UpstreamCredRow, owner_username : String) -> Json {
 }
 
 ///|
-fn normalize_event_outcome(raw : String) -> String {
+fn normalize_event_outcome(raw : String, status_code : Int32) -> String {
+  if status_code == 404 && (raw == "not_found" || raw == "upstream_error") {
+    return "not_found"
+  }
   match raw {
     "completed" | "head_ok" | "not_modified" => "ok"
+    "not_found" => "not_found"
     "client_disconnected" | "aborted" => "client_abort"
     "upstream_timeout"
     | "upstream_truncated"
@@ -1115,7 +1119,10 @@ async fn handle_admin_get_events(
           ("bytes", i64_json(ev.bytes)),
           ("status_code", i64_json(ev.status_code.to_int64())),
           ("upstream_status", i64_json(ev.upstream_status.to_int64())),
-          ("outcome", Json::string(normalize_event_outcome(ev.outcome))),
+          (
+            "outcome",
+            Json::string(normalize_event_outcome(ev.outcome, ev.status_code)),
+          ),
           ("duration_ms", i64_json(ev.duration_ms)),
           ("client_ip", Json::string(ev.client_ip)),
           ("created_at", Json::string(unix_sec_to_iso8601(ev.created_at))),

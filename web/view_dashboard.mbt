@@ -272,6 +272,7 @@ pub fn view_dashboard(model : Model, emit : @cmd.Emit[Msg]) -> @html.Html {
         @html.div(class="chip-group", [
           filter_chip("all", "全部"),
           filter_chip("ok", "成功 ok"),
+          filter_chip("not_found", "未命中 404"),
           filter_chip("client_abort", "客户端中止"),
           filter_chip("quota_exceeded", "配额超限"),
           filter_chip("upstream_error", "上游错误"),
