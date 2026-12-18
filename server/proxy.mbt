@@ -958,7 +958,7 @@ async fn handle_v2_auth(
   let parsed_scopes = @core.parse_scopes_for_host(
     raw_scopes,
     host_mode,
-    extra_registries=state.config.extra_registries,
+    extra_registries=state.extra_registries,
   )
   match parsed_scopes {
     ScopeError(err) => {
@@ -1026,7 +1026,7 @@ async fn handle_v2_auth(
       return
     }
     PullRepos(registry~, repos~) => {
-      let spec = match state.config.resolve_registry_spec(registry) {
+      let spec = match state.resolve_registry_spec(registry) {
         Some(s) => s
         None => {
           send_oci_error(
@@ -1371,7 +1371,7 @@ async fn handle_v2_proxy(
     )
     return
   }
-  let spec = match state.config.resolve_registry_spec(registry) {
+  let spec = match state.resolve_registry_spec(registry) {
     Some(s) => s
     None => {
       send_oci_error(
@@ -1918,7 +1918,7 @@ pub async fn handle_request(
     method_to_str(req.meth),
     pathname,
     host_mode,
-    extra_registries=state.config.extra_registries,
+    extra_registries=state.extra_registries,
   )
   match route {
     NotFound => send_minimal_404(conn, is_head)

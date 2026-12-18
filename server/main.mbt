@@ -14,6 +14,9 @@ let auth_user_rate_limit : Int32 = 120
 let auth_rate_window_sec : Int64 = 60L
 
 ///|
+let admin_login_ip_rate_limit : Int32 = 30
+
+///|
 /// Shared runtime state for the redocker v2 native server.
 pub struct AppState {
   config : Config
@@ -22,8 +25,10 @@ pub struct AppState {
   token_store : TokenStore
   ip_limiter : RateLimiter
   user_limiter : RateLimiter
+  admin_login_limiter : RateLimiter
   global_sem : @semaphore.Semaphore
   user_sems : Map[Int64, @semaphore.Semaphore]
+  mut extra_registries : Array[String]
 }
 
 ///|
@@ -32,6 +37,10 @@ pub fn AppState::new(
   crypto : CryptoKeys,
   db : Db,
 ) -> AppState {
+  let effective_extra = match db.get_setting("extra_registries") {
+    Ok(Some(csv)) => @core.parse_extra_registries(csv)
+    _ => config.extra_registries
+  }
   {
     config,
     crypto,
@@ -39,8 +48,36 @@ pub fn AppState::new(
     token_store: TokenStore::new(max_entries=10000),
     ip_limiter: RateLimiter::new(auth_ip_rate_limit, auth_rate_window_sec),
     user_limiter: RateLimiter::new(auth_user_rate_limit, auth_rate_window_sec),
+    admin_login_limiter: RateLimiter::new(
+      admin_login_ip_rate_limit, auth_rate_window_sec,
+    ),
     global_sem: @semaphore.Semaphore(global_concurrency_limit),
     user_sems: Map([]),
+    extra_registries: effective_extra,
+  }
+}
+
+///|
+pub fn AppState::resolve_registry_spec(
+  self : AppState,
+  registry : String,
+) -> @core.RegistrySpec? {
+  let base = match
+    @core.lookup_registry(registry, extra_registries=self.extra_registries) {
+    Some(s) => s
+    None => return None
+  }
+  match self.config.upstream_overrides.get(base.canonical_host) {
+    Some(ov) =>
+      Some({
+        canonical_host: base.canonical_host,
+        api_base: ov.api_base,
+        token_url: ov.token_url,
+        service_name: ov.service_name.unwrap_or(base.service_name),
+        allow_managed_private: base.allow_managed_private,
+        allow_passthrough: base.allow_passthrough,
+      })
+    None => Some(base)
   }
 }
 
@@ -115,10 +152,22 @@ async fn main {
           }
         }
         match db.bootstrap_admin_if_empty(admin_user, pw_hash) {
-          Ok(Some(u)) =>
+          Ok(Some(u)) => {
+            ignore(
+              db.create_access_key(
+                crypto,
+                u.id,
+                u.id,
+                @core.KeyKind::Personal,
+                name="default",
+                login_username=Some(u.username),
+                login_secret=Some(admin_pass),
+              ),
+            )
             println(
               "redocker-server bootstrapped initial admin user: " + u.username,
             )
+          }
           Ok(None) => ()
           Err(e) => {
             println(

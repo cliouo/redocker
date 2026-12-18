@@ -24,6 +24,8 @@ pub fn effective_key_quota(Int64?, Int64?) -> Int64?
 
 pub fn encode_basic_auth(String, String) -> String
 
+pub fn extract_session_cookie(String, Bool) -> String?
+
 pub async fn handle_admin_request(AppState, @http.RequestHeader, @http.ServerConnection, String, String, String, String) -> Unit
 
 pub async fn handle_request(AppState, @http.RequestHeader, @http.ServerConnection) -> Unit
@@ -66,6 +68,8 @@ pub fn resolve_redirect_url(ParsedUrl, String, allow_private_upstream? : Bool) -
 
 pub let styles_css : String
 
+pub fn unix_sec_to_iso8601(Int64) -> String
+
 pub fn unix_sec_to_utc_ym(Int64) -> String
 
 pub fn upstream_cred_aad(Int64, Int64, String, Int32) -> Bytes
@@ -73,6 +77,8 @@ pub fn upstream_cred_aad(Int64, Int64, String, Int32) -> Bytes
 pub fn url_encode_query(String) -> String
 
 pub fn validate_outbound_url(String, allow_private_upstream? : Bool) -> Result[ParsedUrl, SsrfError]
+
+pub fn verify_admin_origin(String?, String, String) -> Bool
 
 pub fn verify_password(String, String) -> Bool
 
@@ -127,11 +133,14 @@ pub struct AppState {
   token_store : TokenStore
   ip_limiter : RateLimiter
   user_limiter : RateLimiter
+  admin_login_limiter : RateLimiter
   global_sem : @semaphore.Semaphore
   user_sems : Map[Int64, @semaphore.Semaphore]
+  mut extra_registries : Array[String]
 }
 pub fn AppState::get_user_semaphore(Self, Int64) -> @semaphore.Semaphore
 pub fn AppState::new(Config, CryptoKeys, Db) -> Self
+pub fn AppState::resolve_registry_spec(Self, String) -> @core.RegistrySpec?
 
 #derive(Eq, @debug.Debug)
 pub(all) enum CidrBlock {
@@ -179,9 +188,11 @@ pub fn Db::close(Self) -> Unit
 pub fn Db::count_users(Self) -> Result[Int64, DbError]
 pub fn Db::create_access_key(Self, CryptoKeys, Int64, Int64, @core.KeyKind, name? : String, login_username? : String?, login_secret? : String?, subdomain_slug? : String?, bound_upstream_cred_id? : Int64?, share_registry? : String?, share_repository? : String?, admin_quota_bytes? : Int64?, user_quota_bytes? : Int64?, expires_at? : Int64?, now? : Int64) -> Result[AccessKeyRow, DbError]
 pub fn Db::create_admin_session(Self, String, Int64, String, Int64, now? : Int64) -> Result[Unit, DbError]
-pub fn Db::create_upstream_cred(Self, CryptoKeys, Int64, String, String, String, String, now? : Int64) -> Result[UpstreamCredRow, DbError]
+pub fn Db::create_upstream_cred(Self, CryptoKeys, Int64, String, String, String, String, name? : String, now? : Int64) -> Result[UpstreamCredRow, DbError]
 pub fn Db::create_user(Self, String, String, role? : String, monthly_quota_bytes? : Int64?, total_quota_bytes? : Int64?, now? : Int64) -> Result[UserRow, DbError]
 pub fn Db::delete_admin_session(Self, String) -> Result[Unit, DbError]
+pub fn Db::delete_other_admin_sessions(Self, Int64, String) -> Result[Unit, DbError]
+pub fn Db::delete_user_admin_sessions(Self, Int64) -> Result[Unit, DbError]
 pub fn Db::exec_checked(Self, String) -> Result[Unit, DbError]
 pub fn Db::extend_reservation(Self, String, Int64, now? : Int64) -> ReserveResult
 pub fn Db::extend_reservation_range(Self, String, Int64, Int64, now? : Int64) -> ReserveResult
@@ -191,6 +202,7 @@ pub fn Db::get_access_key_by_slug(Self, String) -> Result[AccessKeyRow?, DbError
 pub fn Db::get_admin_session(Self, String, now? : Int64) -> Result[AdminSessionRow?, DbError]
 pub fn Db::get_overview_stats(Self, period? : String, user_id? : Int64?) -> Result[OverviewStats, DbError]
 pub fn Db::get_setting(Self, String) -> Result[String?, DbError]
+pub fn Db::get_today_bytes(Self, Int64, user_id? : Int64?) -> Result[Int64, DbError]
 pub fn Db::get_transfer(Self, String) -> Result[TransferRow?, DbError]
 pub fn Db::get_upstream_cred_by_id(Self, Int64) -> Result[UpstreamCredRow?, DbError]
 pub fn Db::get_user_by_id(Self, Int64) -> Result[UserRow?, DbError]
@@ -201,6 +213,7 @@ pub fn Db::list_access_keys(Self, user_id? : Int64?) -> Result[Array[AccessKeyRo
 pub fn Db::list_pull_events(Self, limit? : Int32, user_id? : Int64?) -> Result[Array[PullEventRow], DbError]
 pub fn Db::list_upstream_creds(Self, user_id? : Int64?) -> Result[Array[UpstreamCredRow], DbError]
 pub fn Db::list_user_cred_records(Self, Int64) -> Result[Array[@core.UserCredRecord], DbError]
+pub fn Db::list_user_usage_summaries(Self, String, user_id? : Int64?) -> Result[Array[UserUsageSummary], DbError]
 pub fn Db::list_users(Self) -> Result[Array[UserRow], DbError]
 pub fn Db::open(String, sync_mode? : SqliteSyncMode) -> Result[Self, DbError]
 pub fn Db::prune_expired_sessions(Self, now? : Int64) -> Result[Int32, DbError]
@@ -214,6 +227,7 @@ pub fn Db::rotate_upstream_cred_secret(Self, CryptoKeys, Int64, String, now? : I
 pub fn Db::set_setting(Self, String, String, now? : Int64) -> Result[Unit, DbError]
 pub fn Db::settle_transfer(Self, String, Int64, String, PullEventMeta?, now? : Int64) -> Result[Bool, DbError]
 pub fn Db::update_access_key(Self, Int64, enabled? : Bool?, admin_quota_bytes? : Int64??, user_quota_bytes? : Int64??, expires_at? : Int64??, now? : Int64) -> Result[AccessKeyRow?, DbError]
+pub fn Db::update_default_personal_key_secret(Self, CryptoKeys, Int64, String, String, now? : Int64) -> Result[Int64?, DbError]
 pub fn Db::update_user(Self, Int64, enabled? : Bool?, monthly_quota_bytes? : Int64??, total_quota_bytes? : Int64??, password_hash? : String?, now? : Int64) -> Result[UserRow?, DbError]
 
 #derive(Eq, @debug.Debug)
@@ -367,6 +381,7 @@ pub(all) struct TransferRow {
 pub(all) struct UpstreamCredRow {
   id : Int64
   user_id : Int64
+  name : String
   registry : String
   repo_prefix : String
   username : String
@@ -407,6 +422,18 @@ pub(all) struct UserRow {
   revoked_at : Int64?
   created_at : Int64
   updated_at : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UserUsageSummary {
+  user_id : Int64
+  username : String
+  role : String
+  enabled : Bool
+  month_used_bytes : Int64
+  total_used_bytes : Int64
+  monthly_quota_bytes : Int64?
+  total_quota_bytes : Int64?
 }
 
 // Type aliases

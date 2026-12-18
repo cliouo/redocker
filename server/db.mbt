@@ -70,6 +70,7 @@ pub(all) struct UserRow {
 pub(all) struct UpstreamCredRow {
   id : Int64
   user_id : Int64
+  name : String
   registry : String
   repo_prefix : String
   username : String
@@ -207,6 +208,19 @@ pub(all) struct OverviewStats {
   month_used_bytes : Int64
   total_reserved_bytes : Int64
   total_events : Int64
+}
+
+///|
+#derive(Eq, @debug.Debug)
+pub(all) struct UserUsageSummary {
+  user_id : Int64
+  username : String
+  role : String
+  enabled : Bool
+  month_used_bytes : Int64
+  total_used_bytes : Int64
+  monthly_quota_bytes : Int64?
+  total_quota_bytes : Int64?
 }
 
 ///|
@@ -530,6 +544,7 @@ fn Db::init_schema(self : Db) -> Result[Unit, DbError] {
       #|CREATE TABLE IF NOT EXISTS upstream_creds (
       #|  id INTEGER PRIMARY KEY AUTOINCREMENT,
       #|  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      #|  name TEXT NOT NULL DEFAULT '',
       #|  registry TEXT NOT NULL CHECK (length(registry) > 0),
       #|  repo_prefix TEXT NOT NULL DEFAULT '',
       #|  username TEXT NOT NULL CHECK (length(username) > 0),
@@ -665,6 +680,23 @@ fn Db::init_schema(self : Db) -> Result[Unit, DbError] {
       Err(e) => return Err(e)
     }
   }
+  // Idempotent migration for pre-T7 databases missing upstream_creds.name
+  let cols = match
+    self.query_all("PRAGMA table_info(upstream_creds);", [], stmt => {
+      col_string(stmt, 1)
+    }) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  if !cols.contains("name") {
+    match
+      self.exec_checked(
+        "ALTER TABLE upstream_creds ADD COLUMN name TEXT NOT NULL DEFAULT '';",
+      ) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
   Ok(())
 }
 
@@ -693,16 +725,17 @@ fn map_upstream_cred_row(stmt : @sqlite.Statement) -> UpstreamCredRow {
   {
     id: col_int64(stmt, 0),
     user_id: col_int64(stmt, 1),
-    registry: col_string(stmt, 2),
-    repo_prefix: col_string(stmt, 3),
-    username: col_string(stmt, 4),
-    secret_nonce: col_bytes(stmt, 5),
-    secret_ciphertext: col_bytes(stmt, 6),
-    enabled: col_bool(stmt, 7),
-    version: col_int32(stmt, 8),
-    revoked_at: col_opt_int64(stmt, 9),
-    created_at: col_int64(stmt, 10),
-    updated_at: col_int64(stmt, 11),
+    name: col_string(stmt, 2),
+    registry: col_string(stmt, 3),
+    repo_prefix: col_string(stmt, 4),
+    username: col_string(stmt, 5),
+    secret_nonce: col_bytes(stmt, 6),
+    secret_ciphertext: col_bytes(stmt, 7),
+    enabled: col_bool(stmt, 8),
+    version: col_int32(stmt, 9),
+    revoked_at: col_opt_int64(stmt, 10),
+    created_at: col_int64(stmt, 11),
+    updated_at: col_int64(stmt, 12),
   }
 }
 
@@ -740,7 +773,7 @@ fn map_access_key_row(stmt : @sqlite.Statement) -> AccessKeyRow {
 let select_user_cols : String = "SELECT id, username, password_hash, role, enabled, monthly_quota_bytes, total_quota_bytes, revoked_at, created_at, updated_at FROM users"
 
 ///|
-let select_cred_cols : String = "SELECT id, user_id, registry, repo_prefix, username, secret_nonce, secret_ciphertext, enabled, version, revoked_at, created_at, updated_at FROM upstream_creds"
+let select_cred_cols : String = "SELECT id, user_id, name, registry, repo_prefix, username, secret_nonce, secret_ciphertext, enabled, version, revoked_at, created_at, updated_at FROM upstream_creds"
 
 ///|
 let select_key_cols : String = "SELECT id, user_id, issued_by_user_id, name, kind, login_username, login_secret_hmac, subdomain_slug, bound_upstream_cred_id, share_registry, share_repository, admin_quota_bytes, user_quota_bytes, used_bytes, reserved_bytes, version, expires_at, enabled, revoked_at, last_used_at, created_at, updated_at FROM access_keys"
@@ -970,6 +1003,7 @@ pub fn Db::create_upstream_cred(
   repo_prefix : String,
   username : String,
   secret_plaintext : String,
+  name~ : String = "",
   now~ : Int64 = now_sec(),
 ) -> Result[UpstreamCredRow, DbError] {
   let canon_reg = @core.canonicalize_registry(registry)
@@ -979,9 +1013,10 @@ pub fn Db::create_upstream_cred(
     let placeholder_cipher = Bytes::make(16, b'\x00')
     match
       self.run_stmt(
-        "INSERT INTO upstream_creds (user_id, registry, repo_prefix, username, secret_nonce, secret_ciphertext, enabled, version, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1, NULL, ?, ?);",
+        "INSERT INTO upstream_creds (user_id, name, registry, repo_prefix, username, secret_nonce, secret_ciphertext, enabled, version, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, NULL, ?, ?);",
         [
           Int64(user_id),
+          sql_text(name),
           sql_text(canon_reg),
           sql_text(clean_prefix),
           sql_text(username),
@@ -2116,6 +2151,125 @@ pub fn Db::delete_admin_session(
     "DELETE FROM admin_sessions WHERE token_hash = ?;",
     [sql_text(token_hash)],
   )
+}
+
+///|
+pub fn Db::delete_other_admin_sessions(
+  self : Db,
+  user_id : Int64,
+  keep_token_hash : String,
+) -> Result[Unit, DbError] {
+  self.run_stmt(
+    "DELETE FROM admin_sessions WHERE user_id = ? AND token_hash != ?;",
+    [Int64(user_id), sql_text(keep_token_hash)],
+  )
+}
+
+///|
+pub fn Db::delete_user_admin_sessions(
+  self : Db,
+  user_id : Int64,
+) -> Result[Unit, DbError] {
+  self.run_stmt(
+    "DELETE FROM admin_sessions WHERE user_id = ?;",
+    [Int64(user_id)],
+  )
+}
+
+///|
+/// Updates the HMAC secret on a user's default personal key (if one matches
+/// `login_username == user.username`) and increments its version.
+pub fn Db::update_default_personal_key_secret(
+  self : Db,
+  crypto : CryptoKeys,
+  user_id : Int64,
+  login_username : String,
+  new_secret : String,
+  now~ : Int64 = now_sec(),
+) -> Result[Int64?, DbError] {
+  self.with_immediate_tx(() => {
+    let existing = match self.get_access_key_by_login_username(login_username) {
+      Ok(Some(k)) if k.user_id == user_id &&
+        k.kind is Personal &&
+        k.revoked_at is None => k
+      Ok(_) => return Ok(None)
+      Err(e) => return Err(e)
+    }
+    let hmac = crypto.compute_key_secret_hmac(new_secret)
+    match
+      self.run_stmt(
+        "UPDATE access_keys SET login_secret_hmac = ?, version = version + 1, updated_at = ? WHERE id = ?;",
+        [Blob(hmac), Int64(now), Int64(existing.id)],
+      ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    Ok(Some(existing.id))
+  })
+}
+
+///|
+pub fn Db::get_today_bytes(
+  self : Db,
+  utc_day_start : Int64,
+  user_id~ : Int64? = None,
+) -> Result[Int64, DbError] {
+  match user_id {
+    Some(uid) =>
+      match
+        self.query_one(
+          "SELECT COALESCE(SUM(bytes), 0) FROM pull_events WHERE created_at >= ? AND user_id = ?;",
+          [Int64(utc_day_start), Int64(uid)],
+          stmt => col_int64(stmt, 0),
+        ) {
+        Ok(Some(n)) => Ok(n)
+        Ok(None) => Ok(0L)
+        Err(e) => Err(e)
+      }
+    None =>
+      match
+        self.query_one(
+          "SELECT COALESCE(SUM(bytes), 0) FROM pull_events WHERE created_at >= ?;",
+          [Int64(utc_day_start)],
+          stmt => col_int64(stmt, 0),
+        ) {
+        Ok(Some(n)) => Ok(n)
+        Ok(None) => Ok(0L)
+        Err(e) => Err(e)
+      }
+  }
+}
+
+///|
+pub fn Db::list_user_usage_summaries(
+  self : Db,
+  period : String,
+  user_id~ : Int64? = None,
+) -> Result[Array[UserUsageSummary], DbError] {
+  let mapper = (stmt : @sqlite.Statement) => {
+    user_id: col_int64(stmt, 0),
+    username: col_string(stmt, 1),
+    role: col_string(stmt, 2),
+    enabled: col_bool(stmt, 3) && col_opt_int64(stmt, 4) is None,
+    month_used_bytes: col_int64(stmt, 5),
+    total_used_bytes: col_int64(stmt, 6),
+    monthly_quota_bytes: col_opt_int64(stmt, 7),
+    total_quota_bytes: col_opt_int64(stmt, 8),
+  }
+  match user_id {
+    Some(uid) =>
+      self.query_all(
+        "SELECT u.id, u.username, u.role, u.enabled, u.revoked_at, COALESCE(um.used_bytes, 0), COALESCE(ua.used_bytes, 0), u.monthly_quota_bytes, u.total_quota_bytes FROM users u LEFT JOIN usage_counters um ON um.user_id = u.id AND um.period = ? LEFT JOIN usage_counters ua ON ua.user_id = u.id AND ua.period = 'all' WHERE u.id = ? ORDER BY u.id ASC;",
+        [sql_text(period), Int64(uid)],
+        mapper,
+      )
+    None =>
+      self.query_all(
+        "SELECT u.id, u.username, u.role, u.enabled, u.revoked_at, COALESCE(um.used_bytes, 0), COALESCE(ua.used_bytes, 0), u.monthly_quota_bytes, u.total_quota_bytes FROM users u LEFT JOIN usage_counters um ON um.user_id = u.id AND um.period = ? LEFT JOIN usage_counters ua ON ua.user_id = u.id AND ua.period = 'all' ORDER BY u.id ASC;",
+        [sql_text(period)],
+        mapper,
+      )
+  }
 }
 
 ///|

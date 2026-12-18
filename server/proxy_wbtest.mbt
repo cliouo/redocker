@@ -545,7 +545,7 @@ async test "proxy e2e: full protocol, isolation, redirect leak guard, revocation
       "/api/stats/overview",
       headers=Map([(@http.CaseInsensitiveString("Host"), admin_host)]),
     )
-    assert_eq(adm_res.code, 501)
+    assert_eq(adm_res.code, 401)
     // ---- Test 2: Apex /v2/ challenge & docker login (GET + POST + login-only token) ----
     let (p_res, _) = raw_http_request(
       proxy_port,
