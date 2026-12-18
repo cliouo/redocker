@@ -1,0 +1,414 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "cliouo/redocker/server"
+
+import {
+  "cliouo/redocker/core",
+  "daqing/sqlite",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/debug",
+  "moonbitstack/mooncrypt/kdf/argon2",
+}
+
+// Values
+pub let app_js : String
+
+pub fn decode_form_component(StringView) -> String
+
+pub fn decrypt_active_upstream_cred(CryptoKeys, UpstreamCredRow) -> String?
+
+pub let default_password_params : @argon2.Params
+
+pub fn effective_key_quota(Int64?, Int64?) -> Int64?
+
+pub fn encode_basic_auth(String, String) -> String
+
+pub async fn handle_admin_request(AppState, @http.RequestHeader, @http.ServerConnection, String, String, String, String) -> Unit
+
+pub async fn handle_request(AppState, @http.RequestHeader, @http.ServerConnection) -> Unit
+
+pub fn hash_password(String, params? : @argon2.Params) -> String raise CryptoError
+
+pub let index_html : String
+
+pub fn is_blocked_ip(@socket.IpAddr) -> Bool
+
+pub fn key_kind_from_str(String) -> @core.KeyKind?
+
+pub fn key_kind_to_str(@core.KeyKind) -> String
+
+pub fn now_ms() -> Int64
+
+pub fn now_sec() -> Int64
+
+pub fn parse_basic_auth(String) -> (String, String)?
+
+pub fn parse_bearer_token(String) -> String?
+
+pub fn parse_cidr_block(String) -> Result[CidrBlock, String]
+
+pub fn parse_http_url(String) -> Result[ParsedUrl, SsrfError]
+
+pub fn parse_query_params(StringView) -> Array[(String, String)]
+
+pub fn parse_trusted_proxies(String) -> Result[Array[CidrBlock], String]
+
+pub fn random_bytes(Int32) -> Bytes raise CryptoError
+
+pub fn random_token_b64url(Int32) -> String raise CryptoError
+
+pub fn redact_url_for_log(String) -> String
+
+pub async fn resolve_and_validate_addr(ParsedUrl, allow_private_upstream? : Bool) -> Result[@socket.Addr, SsrfError]
+
+pub fn resolve_redirect_url(ParsedUrl, String, allow_private_upstream? : Bool) -> Result[ParsedUrl, SsrfError]
+
+pub let styles_css : String
+
+pub fn unix_sec_to_utc_ym(Int64) -> String
+
+pub fn upstream_cred_aad(Int64, Int64, String, Int32) -> Bytes
+
+pub fn url_encode_query(String) -> String
+
+pub fn validate_outbound_url(String, allow_private_upstream? : Bool) -> Result[ParsedUrl, SsrfError]
+
+pub fn verify_password(String, String) -> Bool
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror CryptoError {
+  InvalidMasterKey
+  CsprngUnavailable
+}
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct AccessKeyRow {
+  id : Int64
+  user_id : Int64
+  issued_by_user_id : Int64
+  name : String
+  kind : @core.KeyKind
+  login_username : String?
+  login_secret_hmac : Bytes?
+  subdomain_slug : String?
+  bound_upstream_cred_id : Int64?
+  share_registry : String?
+  share_repository : String?
+  admin_quota_bytes : Int64?
+  user_quota_bytes : Int64?
+  used_bytes : Int64
+  reserved_bytes : Int64
+  version : Int32
+  expires_at : Int64?
+  enabled : Bool
+  revoked_at : Int64?
+  last_used_at : Int64?
+  created_at : Int64
+  updated_at : Int64
+}
+pub fn AccessKeyRow::to_key_context(Self, Bool) -> @core.KeyContext
+
+#derive(Eq, @debug.Debug)
+pub(all) struct AdminSessionRow {
+  token_hash : String
+  user_id : Int64
+  csrf_token : String
+  expires_at : Int64
+  created_at : Int64
+}
+
+pub struct AppState {
+  config : Config
+  crypto : CryptoKeys
+  db : Db
+  token_store : TokenStore
+  ip_limiter : RateLimiter
+  user_limiter : RateLimiter
+  global_sem : @semaphore.Semaphore
+  user_sems : Map[Int64, @semaphore.Semaphore]
+}
+pub fn AppState::get_user_semaphore(Self, Int64) -> @semaphore.Semaphore
+pub fn AppState::new(Config, CryptoKeys, Db) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum CidrBlock {
+  Ipv4(network~ : UInt32, mask~ : UInt32)
+  Ipv6(bytes~ : Bytes, prefix_len~ : Int32)
+}
+pub fn CidrBlock::matches(Self, @socket.IpAddr) -> Bool
+
+pub struct Config {
+  listen_addr : @socket.Addr
+  db_path : String
+  base_domain : String
+  master_key : Bytes
+  init_admin_user : String?
+  init_admin_pass : String?
+  sqlite_sync : SqliteSyncMode
+  trusted_proxies : Array[CidrBlock]
+  extra_registries : Array[String]
+  dockerhub_fallback : (String, String)?
+  upstream_overrides : Map[String, UpstreamOverride]
+  allow_private_upstream : Bool
+}
+pub fn Config::from_env() -> Result[Self, String]
+pub fn Config::from_env_map(Map[String, String]) -> Result[Self, String]
+pub fn Config::is_trusted_proxy(Self, @socket.IpAddr) -> Bool
+pub fn Config::resolve_registry_spec(Self, String) -> @core.RegistrySpec?
+
+pub struct CryptoKeys {
+  k_cred : Bytes
+  k_key_hmac : Bytes
+  k_session : Bytes
+}
+pub fn CryptoKeys::compute_key_secret_hmac(Self, String) -> Bytes
+pub fn CryptoKeys::decrypt_upstream_secret(Self, Int64, Int64, String, Int32, BytesView, BytesView) -> String?
+pub fn CryptoKeys::encrypt_upstream_secret(Self, Int64, Int64, String, Int32, String) -> (Bytes, Bytes) raise CryptoError
+pub fn CryptoKeys::from_master_key(BytesView) -> Self raise CryptoError
+pub fn CryptoKeys::hash_session_token(Self, String) -> String
+pub fn CryptoKeys::verify_key_secret_hmac(Self, String, BytesView) -> Bool
+
+pub struct Db {
+  raw : @sqlite.Database
+}
+pub fn Db::bootstrap_admin_if_empty(Self, String, String, now? : Int64) -> Result[UserRow?, DbError]
+pub fn Db::close(Self) -> Unit
+pub fn Db::count_users(Self) -> Result[Int64, DbError]
+pub fn Db::create_access_key(Self, CryptoKeys, Int64, Int64, @core.KeyKind, name? : String, login_username? : String?, login_secret? : String?, subdomain_slug? : String?, bound_upstream_cred_id? : Int64?, share_registry? : String?, share_repository? : String?, admin_quota_bytes? : Int64?, user_quota_bytes? : Int64?, expires_at? : Int64?, now? : Int64) -> Result[AccessKeyRow, DbError]
+pub fn Db::create_admin_session(Self, String, Int64, String, Int64, now? : Int64) -> Result[Unit, DbError]
+pub fn Db::create_upstream_cred(Self, CryptoKeys, Int64, String, String, String, String, now? : Int64) -> Result[UpstreamCredRow, DbError]
+pub fn Db::create_user(Self, String, String, role? : String, monthly_quota_bytes? : Int64?, total_quota_bytes? : Int64?, now? : Int64) -> Result[UserRow, DbError]
+pub fn Db::delete_admin_session(Self, String) -> Result[Unit, DbError]
+pub fn Db::exec_checked(Self, String) -> Result[Unit, DbError]
+pub fn Db::extend_reservation(Self, String, Int64, now? : Int64) -> ReserveResult
+pub fn Db::extend_reservation_range(Self, String, Int64, Int64, now? : Int64) -> ReserveResult
+pub fn Db::get_access_key_by_id(Self, Int64) -> Result[AccessKeyRow?, DbError]
+pub fn Db::get_access_key_by_login_username(Self, String) -> Result[AccessKeyRow?, DbError]
+pub fn Db::get_access_key_by_slug(Self, String) -> Result[AccessKeyRow?, DbError]
+pub fn Db::get_admin_session(Self, String, now? : Int64) -> Result[AdminSessionRow?, DbError]
+pub fn Db::get_overview_stats(Self, period? : String, user_id? : Int64?) -> Result[OverviewStats, DbError]
+pub fn Db::get_setting(Self, String) -> Result[String?, DbError]
+pub fn Db::get_transfer(Self, String) -> Result[TransferRow?, DbError]
+pub fn Db::get_upstream_cred_by_id(Self, Int64) -> Result[UpstreamCredRow?, DbError]
+pub fn Db::get_user_by_id(Self, Int64) -> Result[UserRow?, DbError]
+pub fn Db::get_user_by_username(Self, String) -> Result[UserRow?, DbError]
+pub fn Db::get_user_usage(Self, Int64, String) -> Result[UsageCounterRow?, DbError]
+pub fn Db::insert_pull_event(Self, PullEventMeta, now? : Int64) -> Result[Unit, DbError]
+pub fn Db::list_access_keys(Self, user_id? : Int64?) -> Result[Array[AccessKeyRow], DbError]
+pub fn Db::list_pull_events(Self, limit? : Int32, user_id? : Int64?) -> Result[Array[PullEventRow], DbError]
+pub fn Db::list_upstream_creds(Self, user_id? : Int64?) -> Result[Array[UpstreamCredRow], DbError]
+pub fn Db::list_user_cred_records(Self, Int64) -> Result[Array[@core.UserCredRecord], DbError]
+pub fn Db::list_users(Self) -> Result[Array[UserRow], DbError]
+pub fn Db::open(String, sync_mode? : SqliteSyncMode) -> Result[Self, DbError]
+pub fn Db::prune_expired_sessions(Self, now? : Int64) -> Result[Int32, DbError]
+pub fn Db::recover_stale_transfers(Self, now? : Int64) -> Result[Int32, DbError]
+pub fn Db::reserve_quota(Self, String, Int64, Int64, String, Int64, now? : Int64) -> ReserveResult
+pub fn Db::reserve_quota_chunked(Self, String, Int64, Int64, String, Int64, now? : Int64) -> ReserveResult
+pub fn Db::revoke_access_key(Self, Int64, now? : Int64) -> Result[Bool, DbError]
+pub fn Db::revoke_upstream_cred(Self, Int64, now? : Int64) -> Result[Bool, DbError]
+pub fn Db::revoke_user(Self, Int64, now? : Int64) -> Result[Bool, DbError]
+pub fn Db::rotate_upstream_cred_secret(Self, CryptoKeys, Int64, String, now? : Int64) -> Result[UpstreamCredRow?, DbError]
+pub fn Db::set_setting(Self, String, String, now? : Int64) -> Result[Unit, DbError]
+pub fn Db::settle_transfer(Self, String, Int64, String, PullEventMeta?, now? : Int64) -> Result[Bool, DbError]
+pub fn Db::update_access_key(Self, Int64, enabled? : Bool?, admin_quota_bytes? : Int64??, user_quota_bytes? : Int64??, expires_at? : Int64??, now? : Int64) -> Result[AccessKeyRow?, DbError]
+pub fn Db::update_user(Self, Int64, enabled? : Bool?, monthly_quota_bytes? : Int64??, total_quota_bytes? : Int64??, password_hash? : String?, now? : Int64) -> Result[UserRow?, DbError]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DbError {
+  code : Int32
+  message : String
+}
+pub fn DbError::to_string(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct OverviewStats {
+  total_users : Int64
+  active_keys : Int64
+  active_transfers : Int64
+  total_used_bytes : Int64
+  month_used_bytes : Int64
+  total_reserved_bytes : Int64
+  total_events : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParsedUrl {
+  scheme : String
+  host : String
+  port : UInt16
+  origin : String
+  path_and_query : String
+}
+pub fn ParsedUrl::to_url_string(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PullEventMeta {
+  request_id : String
+  user_id : Int64?
+  access_key_id : Int64?
+  registry : String
+  repo : String
+  kind : String
+  bytes : Int64
+  status_code : Int32
+  upstream_status : Int32
+  outcome : String
+  duration_ms : Int64
+  client_ip : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PullEventRow {
+  id : Int64
+  request_id : String
+  user_id : Int64?
+  access_key_id : Int64?
+  registry : String
+  repo : String
+  kind : String
+  bytes : Int64
+  status_code : Int32
+  upstream_status : Int32
+  outcome : String
+  duration_ms : Int64
+  client_ip : String
+  created_at : Int64
+}
+
+pub struct RateLimiter {
+  max_requests : Int32
+  window_sec : Int64
+  max_buckets : Int32
+  buckets : Map[String, Array[Int64]]
+}
+pub fn RateLimiter::allow(Self, String, now? : Int64) -> Bool
+pub fn RateLimiter::new(Int32, Int64, max_buckets? : Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ReserveResult {
+  Reserved(Int64)
+  QuotaExceeded(String)
+  Denied(String)
+  DbFailure(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SqliteSyncMode {
+  Normal
+  Full
+}
+pub fn SqliteSyncMode::to_pragma_value(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SsrfError {
+  InvalidUrl(String)
+  SchemeNotAllowed(String)
+  HttpsDowngrade
+  BlockedHost(String)
+  BlockedIp(String)
+  DnsResolutionFailed(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TokenRecord {
+  user_id : Int64
+  key_id : Int64
+  key_version : Int32
+  cred_id : Int64?
+  cred_version : Int32?
+  host_mode : @core.HostMode
+  registry : String
+  allowed_repos : Array[String]
+  is_login_ping : Bool
+  upstream_bearer : String?
+  expires_at : Int64
+  created_at : Int64
+}
+
+pub struct TokenStore {
+  entries : Map[String, TokenRecord]
+  max_entries : Int32
+}
+pub fn TokenStore::evict_cred(Self, Int64) -> Unit
+pub fn TokenStore::evict_key(Self, Int64) -> Unit
+pub fn TokenStore::evict_user(Self, Int64) -> Unit
+pub fn TokenStore::issue(Self, TokenRecord, now? : Int64) -> String raise CryptoError
+pub fn TokenStore::length(Self) -> Int32
+pub fn TokenStore::new(max_entries? : Int32) -> Self
+pub fn TokenStore::sweep_expired(Self, now? : Int64) -> Int32
+pub fn TokenStore::validate(Self, Db, String, now? : Int64) -> TokenValidation
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TokenValidation {
+  Valid(TokenRecord)
+  Invalid(String)
+  Expired
+  Revoked(String)
+  DbError(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TransferRow {
+  transfer_id : String
+  user_id : Int64
+  access_key_id : Int64
+  period : String
+  reserved_bytes : Int64
+  transferred_bytes : Int64
+  state : String
+  started_at : Int64
+  updated_at : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UpstreamCredRow {
+  id : Int64
+  user_id : Int64
+  registry : String
+  repo_prefix : String
+  username : String
+  secret_nonce : Bytes
+  secret_ciphertext : Bytes
+  enabled : Bool
+  version : Int32
+  revoked_at : Int64?
+  created_at : Int64
+  updated_at : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UpstreamOverride {
+  api_base : String
+  token_url : String
+  service_name : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UsageCounterRow {
+  user_id : Int64
+  period : String
+  used_bytes : Int64
+  reserved_bytes : Int64
+  updated_at : Int64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UserRow {
+  id : Int64
+  username : String
+  password_hash : String
+  role : String
+  enabled : Bool
+  monthly_quota_bytes : Int64?
+  total_quota_bytes : Int64?
+  revoked_at : Int64?
+  created_at : Int64
+  updated_at : Int64
+}
+
+// Type aliases
+
+// Traits
