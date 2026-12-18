@@ -2,152 +2,203 @@
 
 # redocker
 
-> A multi-registry Docker pull-through proxy you deploy to Vercel's free tier in one click.
+> A self-hosted Docker pull-through proxy: full-stack MoonBit Native server + embedded Rabbita admin UI.
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/cliouo/redocker&env=DOCKER_USERNAME,DOCKER_PASSWORD&envDescription=Docker%20Hub%20username%20%2B%20a%20Personal%20Access%20Token%20(use%20a%20throwaway%20account)%20for%20authenticated%20pulls&envLink=https://github.com/cliouo/redocker/blob/main/README.en.md%23configuration&project-name=redocker&repository-name=redocker)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-redocker mirrors Docker Hub and other registries (ghcr.io, quay.io, gcr.io, registry.k8s.io, …) through a single Vercel Function bound to your own domain. Point Docker at it to speed up or unblock image pulls — with no server to run.
+redocker v2 mirrors Docker Hub and other registries (ghcr.io, quay.io, registry.k8s.io, gcr.io, mcr.microsoft.com, …) through a single **MoonBit Native binary** bound to your own domain. Point Docker at it to speed up or unblock image pulls — one binary plus one Caddy reverse proxy, nothing else to run. It also provides multi-user management, friend sharing, traffic quotas, one-click temporary keys, and zero-custody private GHCR passthrough.
 
 ## Features
 
-- **One-click deploy** to Vercel's free Hobby plan, on your own domain.
-- **Docker Hub mirror** — a drop-in `registry-mirrors` entry.
-- **Any registry** — `docker pull your-domain/ghcr.io/owner/image`.
-- **Private images** — log in to a registry subdomain; your credentials are forwarded to the upstream, never stored.
-- **Streaming** layer delivery (exempt from Vercel's 4.5 MB body limit), plus an optional bandwidth-saving redirect mode.
-- **Authenticated Docker Hub pulls** with your own token, so rate limits count against your account — not Vercel's shared IPs.
-- **Allowlisted** upstreams — not an open relay.
+- **Full-stack MoonBit** — a shared `core/` compiles to both **Native** (self-hosted single binary) and **JS ESM** (Vercel adapter); the admin console is written in MoonBit `rabbita` and **embedded** in the server binary.
+- **Multi-user & friend sharing** — per-user **transactional traffic quotas** (monthly + total + per-key), **one-click temporary keys** (TTL + quota + instant revocation).
+- **Private GHCR, two modes**:
+  - **Mode A (platform-managed)**: each user stores their own `read:packages` classic PAT (**ChaCha20-Poly1305 encrypted at rest with AAD**, strictly isolated per user); admins can issue exact single-repo `share` keys without exposing their PAT.
+  - **Mode B (zero-custody passthrough)**: `ghcr-<slug>.<BASE_DOMAIN>` authenticates & meters via `<slug>` and forwards the client's own `docker login` PAT **straight upstream without storing it**.
+- **Dual authentication modes** (all single-level subdomains under one `*.<BASE_DOMAIN>` wildcard TLS cert):
+  - **Apex (`<BASE_DOMAIN>`)**: standard `docker login` for Docker Hub, public GHCR/Quay/K8s, personal managed private GHCR, and scoped private shares.
+  - **Mirror subdomain (`<slug>.<BASE_DOMAIN>`)**: login-free public mirror for `/etc/docker/daemon.json` `registry-mirrors`.
+  - **Admin console (`admin.<BASE_DOMAIN>`)**: isolated origin with `__Host-rdk_session` Cookie + CSRF protection.
+- **Streaming** layer distribution; whitelisted upstreams (not an open relay).
 
-## Quick start
+## Quick Start (self-hosted, recommended)
 
-1. **Deploy** — click the button above (or run `npx vercel`). The one-click flow asks for `DOCKER_USERNAME` and `DOCKER_PASSWORD` (your Docker Hub username + an access token) — see the note below for why.
-2. **Add your domain** — *Settings → Domains*, add your (sub)domain and create a `CNAME → cname.vercel-dns.com`. TLS is automatic.
-3. **Verify**:
-   ```bash
-   curl -i https://YOUR_DOMAIN/v2/
-   # → HTTP/2 401, with:
-   #   www-authenticate: Bearer realm="https://YOUR_DOMAIN/v2/auth",service="registry.docker.io"
-   ```
+### 1. Set up DNS
 
-> [!IMPORTANT]
-> **redocker uses your own Docker Hub account.** Vercel egresses from shared IPs, and Docker Hub's anonymous pull limit is per-IP — often already exhausted by others on the same IP (`429`). With `DOCKER_USERNAME` + `DOCKER_PASSWORD` (an access token) set, pulls authenticate as your account (~200 per 6h, counted per account), which is what makes it reliable — so the one-click deploy marks them required. (It still runs anonymously without them, but anonymous pulls are easily rate-limited on shared IPs.)
->
-> Because it carries your Docker Hub credentials, **this is for personal use — don't share the proxy URL publicly**, or others will spend your account's quota. Use a **throwaway account** token (a free token has write/delete scope).
+Create two records pointing at your server, for the zone hosting your `BASE_DOMAIN`:
 
-> [!NOTE]
-> If a pull returns an HTML login page instead of JSON, the project has **Deployment Protection** enabled (off by default for Production); turn it off under *Settings → Deployment Protection*.
+| Record | Type | Value |
+| --- | --- | --- |
+| `docker.mirror.example.com` | `A` (or `AAAA`) | your server IP |
+| `*.docker.mirror.example.com` | `A` (or `AAAA`) | your server IP |
 
-## Usage
+> The wildcard record backs the `*.BASE_DOMAIN` wildcard TLS certificate covering the apex, `admin.*`, and every mirror / passthrough subdomain.
 
-### As a Docker Hub mirror
-
-```jsonc
-// Linux: /etc/docker/daemon.json — macOS/Windows: Docker Desktop → Settings → Docker Engine
-{ "registry-mirrors": ["https://YOUR_DOMAIN"] }
-```
-
-Restart Docker, then `docker pull nginx` as usual.
-
-### Pull any public image (by prefix)
+### 2. Configure the server environment
 
 ```bash
-docker pull YOUR_DOMAIN/library/nginx:latest         # Docker Hub
-docker pull YOUR_DOMAIN/nginx                         # short form → library/nginx
-docker pull YOUR_DOMAIN/ghcr.io/astral-sh/uv:latest   # GitHub Container Registry
-docker pull YOUR_DOMAIN/quay.io/podman/hello:latest   # Quay
-docker pull YOUR_DOMAIN/registry.k8s.io/pause:3.9     # Kubernetes
+cp deploy/.env.server.example deploy/.env.server
+openssl rand -hex 32   # generate REDOCKER_MASTER_KEY
 ```
 
-A first path segment containing a dot (`ghcr.io`) is treated as the upstream registry; Docker Hub namespaces never contain dots, so there's no ambiguity. `registry-mirrors` only mirrors Docker Hub, so use this form for everything else.
+Edit `deploy/.env.server` and at minimum fill in:
 
-Built-in registries: `docker.io`, `ghcr.io`, `quay.io`, `gcr.io`, `registry.k8s.io`, `k8s.gcr.io`, `mcr.microsoft.com`, `public.ecr.aws`, `registry.gitlab.com`, `nvcr.io`, `*.pkg.dev`. Add more with `EXTRA_REGISTRIES`.
-
-### Private images
-
-Private images need a per-registry login, so use a **registry subdomain** and log in there. The proxy forwards your credentials to the upstream and never stores them.
-
-```bash
-# one-time: add ghcr.YOUR_DOMAIN to the SAME Vercel project (Settings → Domains) + a CNAME record
-echo <TOKEN> | docker login ghcr.YOUR_DOMAIN -u <USERNAME> --password-stdin
-docker pull ghcr.YOUR_DOMAIN/owner/private-image:tag
-```
-
-Subdomain → registry: `ghcr`, `quay`, `gcr`, `k8s`, `mcr`, `ecr`, `gitlab`, `nvcr`, `docker`. Add more with `EXTRA_SUBDOMAINS="label=host"`. (A ghcr token needs the `read:packages` scope.)
+- `REDOCKER_BASE_DOMAIN` — your apex domain (e.g. `docker.mirror.example.com`).
+- `REDOCKER_MASTER_KEY` — the output of `openssl rand -hex 32` above (64 hex chars).
+- `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` — the initial admin created on first boot; change it after first login.
 
 > [!WARNING]
-> Don't put a private-repo token in the proxy's environment variables on a public deployment — that exposes those images to anyone who can reach it. The subdomain-login flow keeps credentials on the client.
+> **Back up `REDOCKER_MASTER_KEY` separately from the SQLite database** (e.g. in a password manager). It is not stored in the DB; losing it makes encrypted data (such as user PATs) unrecoverable.
 
-## Configuration
-
-`DOCKER_USERNAME` / `DOCKER_PASSWORD` are set during the one-click deploy (see the note above); the rest are optional. Adjust them in the Vercel dashboard (*Settings → Environment Variables*) or with `vercel env add`.
-
-| Variable | Default | Description |
-|---|---|---|
-| `DOCKER_USERNAME` / `DOCKER_PASSWORD` | **required** | Docker Hub username + access token. Authenticated pulls count against your account's rate limit instead of Vercel's shared-IP anonymous bucket (which is easily `429`'d). Use a **throwaway account** — a free token has write/delete scope. |
-| `BLOB_MODE` | `stream` | `stream` proxies layer bytes (real acceleration, uses Vercel bandwidth). `redirect` hands the CDN `307` back to the client (saves bandwidth; the client must be able to reach the CDN). |
-| `EXTRA_REGISTRIES` | — | Extra registry hosts for prefix routing, comma-separated. |
-| `EXTRA_SUBDOMAINS` | — | Extra `label=host` subdomain mappings, comma-separated. |
-| `LIBRARY_REDIRECT` | auto | Force `library/` expansion on/off (auto-on for Docker Hub). |
-| `UPSTREAM_REGISTRY` / `UPSTREAM_AUTH` / `UPSTREAM_SERVICE` | Docker Hub | Override the default upstream (e.g. to chain through another Docker Hub mirror). |
-
-## How it works
-
-`docker pull` is a sequence of Registry v2 HTTP calls. redocker proxies them and rewrites just enough to keep the client coming back through it — chiefly the `WWW-Authenticate` realm, so authentication (and optional credential injection) always flows through the proxy.
-
-<details><summary>Pull sequence</summary>
-
-```
-docker client                redocker (Vercel)              registry
-     │  GET /v2/                    │                            │
-     │ ───────────────────────────►│ ──────────────────────────►│
-     │                             │ ◄── 401 WWW-Authenticate ──│
-     │ ◄── 401, realm REWRITTEN ───│      (realm → /v2/auth)     │
-     │  GET /v2/auth?scope&service  │                            │
-     │ ───────────────────────────►│  GET <realm>/token         │
-     │                             │ ──(+ credentials)─────────►│
-     │ ◄────────── token ──────────│ ◄────────── token ─────────│
-     │  GET .../manifests/<ref>     │                            │
-     │ ───────────────────────────►│ ─────────────────────────►│
-     │ ◄────────── manifest ───────│ ◄───────── manifest ───────│
-     │  GET .../blobs/<digest>      │                            │
-     │ ───────────────────────────►│ ─────────────────────────►│  307 → CDN
-     │ ◄─── layer bytes (stream) ───│ ◄═══════ stream ═══════════╛
-```
-
-</details>
-
-- **Token realm rewrite** — every `401`'s realm points back to `/v2/auth`.
-- **`library/` expansion** — single-name Docker Hub images `301` to `library/<name>`.
-- **Routing** — apex domain: Docker Hub plus `/v2/<host>/…` prefixes; a registry subdomain pins the whole host to one upstream (which is what makes per-registry login work).
-- **Blobs** — streamed through (or `307`-redirected). `fetch` drops `Authorization` on the cross-origin CDN hop, so tokens never leak.
-- **Stateless** — no server cache; Docker's local layer cache avoids re-pulls.
-
-## Development
+### 3. Configure Caddy
 
 ```bash
-npm run test:unit     # deterministic routing/auth tests (mocked network)
-
-# End-to-end flow against a real upstream (curl speaks the same API as docker).
-# Use a reachable Docker Hub mirror as the upstream if docker.io is blocked:
-UPSTREAM_REGISTRY=https://docker.m.daocloud.io \
-UPSTREAM_AUTH=https://m.daocloud.io/auth \
-UPSTREAM_SERVICE=docker.m.daocloud.io \
-LIBRARY_REDIRECT=1 node local-server.js &
-BASE=http://localhost:8787 bash test/v2-flow.sh
+cp deploy/Caddyfile.example deploy/Caddyfile
 ```
 
-Layout: `src/proxy.js` (runtime-agnostic core) · `src/node-adapter.js` (Node ⇄ Web bridge) · `api/proxy.js` (Vercel function) · `local-server.js` (local dev server) · `test/`.
+Caddy obtains the wildcard certificate (`*.<BASE_DOMAIN>`) via the ACME **DNS-01** challenge. The official `caddy:2` image ships no DNS provider, so `deploy/Caddyfile.Dockerfile` builds a custom image with the Cloudflare DNS plugin (swap in Aliyun in that Dockerfile — see the comments at the top of `deploy/Caddyfile.example`).
+
+Caddy needs only two variables; put them in a gitignored `deploy/.env`, separate from the server secrets:
+
+```bash
+# deploy/.env
+REDOCKER_BASE_DOMAIN=docker.mirror.example.com
+CF_API_TOKEN=your-cloudflare-api-token   # Zone → DNS → Edit permission
+```
+
+> [!NOTE]
+> `REDOCKER_MASTER_KEY` is passed only to the `redocker` container (via `env_file: .env.server`) and is **never** exposed to the Caddy container.
+
+### 4. Start it
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+The server listens on the internal network at `0.0.0.0:8787`, is **not published** to the public internet, and is reachable only from Caddy (which publishes ports `80`/`443`).
+
+### 5. Log into the admin console
+
+Open `https://admin.<BASE_DOMAIN>` and sign in with the initial admin account, then:
+
+1. Add your GHCR PAT (`read:packages` scope).
+2. Create users and keys (personal / share / mirror / passthrough).
+3. Copy the login and pull commands the console generates.
+
+## Usage Examples
+
+### Apex: log in and pull
+
+```bash
+# Log in with a key created in the admin console (copy the command it prints):
+docker login docker.mirror.example.com
+
+# Docker Hub (anonymous, or authenticated against your own account quota):
+docker pull docker.mirror.example.com/library/alpine:latest
+
+# Public GHCR / Quay / K8s (the first path segment is the registry):
+docker pull docker.mirror.example.com/ghcr.io/owner/public-image:tag
+docker pull docker.mirror.example.com/registry.k8s.io/pause:latest
+```
+
+### Public image mirror (registry-mirrors)
+
+Add the mirror subdomain to `/etc/docker/daemon.json`:
+
+```json
+{
+  "registry-mirrors": ["https://<slug>.docker.mirror.example.com"]
+}
+```
+
+Then `sudo systemctl restart docker` and pull normally.
+
+> [!NOTE]
+> **Why `daemon.json` doesn't send your `docker login` credentials.** `registry-mirrors` is a **pull-through cache for Docker Hub (`docker.io`)**: the daemon treats the mirror as an anonymous upstream, rewrites only the public Docker Hub namespace onto the mirror host, and **never** forwards your registry credentials to it. For that reason mirror subdomains are, by construction, public-only — they have (and can receive) no private-registry credentials.
+
+### Private GHCR (zero-custody passthrough)
+
+To pull private GHCR images without handing your PAT to the platform, use the passthrough subdomain:
+
+```bash
+echo <GHCR_PAT> | docker login ghcr-<slug>.docker.mirror.example.com -u <username> --password-stdin
+docker pull ghcr-<slug>.docker.mirror.example.com/owner/private-image:tag
+```
+
+The client's `docker login` PAT is forwarded **verbatim to ghcr.io**; redocker never stores it. `<slug>` is used only for authentication and traffic metering.
+
+## SQLite Backup & Restore
+
+```bash
+# Online backup (WAL-safe, no need to stop the server):
+scripts/backup-sqlite.sh \
+  --db /var/lib/docker/volumes/deploy_redocker_data/_data/redocker.db \
+  --out-dir /var/backups/redocker --keep 14
+```
+
+To restore: stop the service, overwrite `redocker.db` in the `deploy_redocker_data` volume with a backup `.db` file, and restart.
+
+> [!IMPORTANT]
+> The backup script uses SQLite's online backup API (`.backup`), so it is safe to run while the server writes in WAL mode — but **back up `REDOCKER_MASTER_KEY` separately**: it is not inside the `.db` file.
+
+## Vercel Compatibility Mode (secondary / legacy)
+
+redocker v2 can still compile `vercel_bridge/` to **JS ESM** and run on Vercel, but it is intended for testing or temporary use only.
+
+> [!WARNING]
+> **Vercel's Acceptable Use Policy / Fair Use policy restricts proxy usage**, and the free tier bills by shared IP and bandwidth. For regular or production use, self-host the Native server above.
+
+```bash
+npm run build:vercel-core   # compile vercel_bridge into src/generated/redocker_core.js
+```
+
+The Vercel mode is strictly stateless with **fail-closed** authentication env vars:
+
+| Variable | Meaning |
+| --- | --- |
+| `PROXY_AUTH_SECRET` | **Required** whenever `PROXY_TOKEN` / `PROXY_USERS` is set; at least **32 bytes** (e.g. `openssl rand -hex 32`). Never reuse `PROXY_TOKEN` or a user password; a missing/short secret fails closed with HTTP 500. |
+| `PROXY_TOKEN` or `PROXY_USERS` | Configure **at most one** (setting both fails closed). `PROXY_TOKEN` is a single shared password; `PROXY_USERS` is a `{"user":"password"}` JSON object. |
+| `BASE_DOMAIN` | Pins host routing to a base domain compiled into the core (e.g. `mirror.example.com`); when unset, the legacy subdomain heuristic remains. |
+| `AUTH_MODE` | `public` (or unset with no `PROXY_TOKEN`/`PROXY_USERS`) keeps the legacy public pull-through behavior. |
+| `ALLOW_AUTH_REDIRECT` | `1` allows HTTPS-only blob redirects in auth mode. |
+
+> With `PROXY_AUTH_SECRET` plus `PROXY_TOKEN`/`PROXY_USERS` present, the proxy becomes read-only authenticated mode: only `GET`/`HEAD` (plus `POST /v2/auth`) are allowed, and `/v2/auth` issues short-lived stateless `rdk1.` tokens.
+
+## Configuration Reference
+
+**Self-hosted server** (`deploy/.env.server` — see `deploy/.env.server.example` for full comments):
+
+| Variable | Meaning |
+| --- | --- |
+| `REDOCKER_LISTEN` | Listen address; keep `0.0.0.0:8787` inside the container. |
+| `REDOCKER_DB` | SQLite file path (default `/data/redocker.db`). |
+| `REDOCKER_BASE_DOMAIN` | Public base domain; **required**. |
+| `REDOCKER_MASTER_KEY` | 64-hex-char master key; **required**. |
+| `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` | Initial admin on first boot. |
+| `REDOCKER_TRUSTED_PROXIES` | Only trust these proxies' `X-Forwarded-*` (default `172.30.0.0/24`). |
+| `REDOCKER_SQLITE_SYNC` | `NORMAL` (default) or `FULL`. |
+| `DOCKER_HUB_FALLBACK_USER` / `DOCKER_HUB_FALLBACK_PAT` | Optional Docker Hub fallback account; **off by default**. |
+
+## Development & Testing
+
+```bash
+moon test --target native core server    # Native-target tests
+moon test --target js core web           # JS-target tests
+bash scripts/build-assets.sh             # build frontend / bridge assets (both targets by default)
+npm run test:unit                        # deterministic routing/auth tests (mocked network)
+node --test test/mock-upstream.test.mjs  # mock upstream self-test
+node test/e2e-v2-protocol.mjs            # E2E protocol/security/quota acceptance (see env vars at top of file)
+```
+
+## How It Works
+
+A shared `core/` holds host routing, repository normalization, and policy evaluation; the same logic compiles into both the Native server (self-hosted) and the JS ESM adapter (Vercel). Apex and mirror subdomains pick the upstream registry from the first path segment (defaulting to Docker Hub when it has no dot); the `ghcr-<slug>` passthrough subdomain pins the registry to ghcr.io. Upstream registries are a built-in whitelist (`core/repo.mbt`), never an open relay.
 
 ## Limitations
 
-Built for **personal, low-volume** use on Vercel's free tier.
-
-- **Bandwidth** — Hobby includes 100 GB/month egress with no overage; exceeding it pauses the project until the next cycle. `stream` mode counts every layer byte; Docker's local cache and `BLOB_MODE=redirect` help.
-- **Rate limits** — set `DOCKER_USERNAME`/`DOCKER_PASSWORD` so Docker Hub pulls aren't throttled on Vercel's shared IPs.
-- **Function duration** — 300 s; a single multi-GB layer over a slow link can time out in `stream` mode.
-- **Terms** — the Hobby plan is for personal, non-commercial use.
-- **No server-side cache** — every cold pull is a live upstream round-trip.
+- **Public images first** — mirror subdomains (`registry-mirrors`) are inherently public-only, as explained above.
+- **Private GHCR needs upstream credentials** — either Mode A (managed PAT) or Mode B (client passthrough).
+- **No server-side cache** — every cold pull is a live upstream fetch (mitigated by Docker's local cache).
 
 ## License
 
