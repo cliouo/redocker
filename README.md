@@ -29,8 +29,8 @@ redocker v2 通过一个绑定到你自己域名的 **MoonBit 原生单二进制
 
 | 记录 | 类型 | 值 |
 | --- | --- | --- |
-| `docker.mirror.example.com` | `A`（或 `AAAA`） | 你的服务器 IP |
-| `*.docker.mirror.example.com` | `A`（或 `AAAA`） | 你的服务器 IP |
+| `BASE_DOMAIN`（如 `docker.mirror.example.com`） | `A`（或 `AAAA`） | 你的服务器 IP |
+| `*.<BASE_DOMAIN>`（如 `*.docker.mirror.example.com`） | `A`（或 `AAAA`） | 你的服务器 IP |
 
 > 通配符记录用于签发 `*.BASE_DOMAIN` 通配符 TLS 证书，覆盖 apex、`admin.*` 以及所有镜像 / 透传子域名。
 
@@ -48,7 +48,7 @@ openssl rand -hex 32   # 生成 REDOCKER_MASTER_KEY
 - `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` —— 首次启动时创建的初始管理员账号，登录后请尽快改密。
 
 > [!WARNING]
-> **`REDOCKER_MASTER_KEY` 一定要和 SQLite 数据库分开备份**（例如放进密码管理器）。它不在数据库里；一旦丢失，数据库里加密存储的数据（如用户 PAT）将无法恢复。
+> **`REDOCKER_MASTER_KEY` 一定要和 SQLite 数据库分开备份**（例如放进密码管理器）。它不在数据库里；一旦丢失，数据库里加密存储的数据（如用户 PAT）将无法恢复。`deploy/.env.server` 含有明文密钥与管理员密码，不要提交到版本库。
 
 ### 3. 配置 Caddy
 
@@ -99,9 +99,12 @@ docker pull docker.mirror.example.com/library/alpine:latest
 # 公开 GHCR / Quay / K8s（路径首段即 registry）：
 docker pull docker.mirror.example.com/ghcr.io/owner/public-image:tag
 docker pull docker.mirror.example.com/registry.k8s.io/pause:latest
+
+# 私有 GHCR（模式 A：平台托管 PAT；personal 密钥或精确单仓库 share 密钥）：
+docker pull docker.mirror.example.com/ghcr.io/owner/private-image:tag
 ```
 
-### 公开镜像镜像源（registry-mirrors）
+### 公开镜像源（registry-mirrors）
 
 在 `/etc/docker/daemon.json` 里把镜像子域名填进 `registry-mirrors`：
 
@@ -114,7 +117,7 @@ docker pull docker.mirror.example.com/registry.k8s.io/pause:latest
 然后 `sudo systemctl restart docker`，正常 `docker pull` 即可。
 
 > [!NOTE]
-> **为什么 `daemon.json` 不会带上 `docker login` 的凭据？** `registry-mirrors` 是 Docker Hub（`docker.io`）的**透传缓存**：守护进程把镜像源当作匿名上游，只把 `docker.io` 的公开命名空间重写到镜像域名，**从不**向镜像源转发你的 registry 登录凭据。因此镜像子域名在安全上只能提供**公开镜像**——它没有（也拿不到）任何私仓凭据。
+> **为什么 `daemon.json` 不会带上 `docker login` 的凭据？** `registry-mirrors` 是 Docker Hub（`docker.io`）的**透传缓存**：守护进程把镜像源当作匿名上游，只把 `docker.io` 的公开命名空间重写到镜像域名，**从不**向镜像源转发你的 registry 登录凭据。因此镜像子域名出于安全考虑只提供**公开镜像**——它没有、也拿不到任何私仓凭据。
 
 ### 私有 GHCR（零托管透传）
 
@@ -136,7 +139,7 @@ scripts/backup-sqlite.sh \
   --out-dir /var/backups/redocker --keep 14
 ```
 
-恢复：停掉服务，把备份的 `.db` 文件覆盖回 `deploy_redocker_data` 卷里的 `redocker.db`，再重新启动。
+恢复：停掉服务，把备份的 `.db` 文件覆盖回 `deploy_redocker_data` 卷里的 `redocker.db`（同时删除旧的 `redocker.db-wal` / `redocker.db-shm`），再重新启动。
 
 > [!IMPORTANT]
 > 备份脚本用 SQLite 的在线备份 API（`.backup`），可在 WAL 模式下不停服运行；但**务必把 `REDOCKER_MASTER_KEY` 单独备份**——它不在 `.db` 文件里。
@@ -157,12 +160,12 @@ Vercel 模式严格无状态，采用**失败即关闭（fail-closed）**的鉴�
 | 变量 | 说明 |
 | --- | --- |
 | `PROXY_AUTH_SECRET` | 只要配置了 `PROXY_TOKEN` / `PROXY_USERS` 就**必填**，至少 **32 字节**（如 `openssl rand -hex 32`）。禁止复用 `PROXY_TOKEN` 或用户密码；缺失 / 过短直接 HTTP 500。 |
-| `PROXY_TOKEN` 或 `PROXY_USERS` | 二者**最多配一个**（都配则失败关闭）。`PROXY_TOKEN` 是单一共享密码；`PROXY_USERS` 是 `{"用户":"密码"}` JSON 对象。 |
+| `PROXY_TOKEN` 或 `PROXY_USERS` | 二者**最多配一个**（都配则失败关闭）。`PROXY_TOKEN` 是单一共享密码（任意非空用户名均可）；`PROXY_USERS` 是 `{"用户":"密码"}` JSON 对象。 |
 | `BASE_DOMAIN` | 把 host 路由钉在编译进核心的基准域名上（如 `mirror.example.com`）；未设置时保留旧式子域名启发式。 |
-| `AUTH_MODE` | `public`（或未设置且无 `PROXY_TOKEN`/`PROXY_USERS`）保持旧版公开透传行为。 |
+| `AUTH_MODE` | `public` 显式关闭鉴权并保持旧版公开透传行为；未设置且无 `PROXY_TOKEN`/`PROXY_USERS` 时也保持公开行为。 |
 | `ALLOW_AUTH_REDIRECT` | `1` 时允许认证模式下 HTTPS blob 重定向。 |
 
-> `PROXY_AUTH_SECRET` 与 `PROXY_TOKEN` / `PROXY_USERS` 一起出现时，代理进入只读鉴权模式：仅允许 `GET`/`HEAD`（外加 `POST /v2/auth`），`/v2/auth` 签发短时无状态 `rdk1.` token。
+> `PROXY_AUTH_SECRET` 与 `PROXY_TOKEN` / `PROXY_USERS` 一起出现时，代理进入只读鉴权模式：仅允许 `GET`/`HEAD`（外加 `POST /v2/auth`），`/v2/auth` 签发短时无状态 `rdk1.` token。其余旧版变量（如 `DOCKER_USERNAME` / `DOCKER_PASSWORD`、`EXTRA_REGISTRIES`）见 `.env.example`。
 
 ## 配置参考
 
@@ -171,13 +174,16 @@ Vercel 模式严格无状态，采用**失败即关闭（fail-closed）**的鉴�
 | 变量 | 说明 |
 | --- | --- |
 | `REDOCKER_LISTEN` | 监听地址，容器内保持 `0.0.0.0:8787`。 |
-| `REDOCKER_DB` | SQLite 文件路径（默认 `/data/redocker.db`）。 |
+| `REDOCKER_DB` | SQLite 文件路径（`.env.server.example` 为 `/data/redocker.db`；服务端未设置时回退 `./redocker.db`，容器 `WORKDIR /data`）。 |
 | `REDOCKER_BASE_DOMAIN` | 公开基准域名，**必填**。 |
 | `REDOCKER_MASTER_KEY` | 64 位十六进制主密钥，**必填**。 |
 | `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` | 首次启动初始管理员。 |
-| `REDOCKER_TRUSTED_PROXIES` | 仅信任这些反代的 `X-Forwarded-*`（默认 `172.30.0.0/24`）。 |
+| `REDOCKER_TRUSTED_PROXIES` | 仅信任这些反代的 `X-Forwarded-*`（`.env.server.example` 为 `172.30.0.0/24`，与 compose 固定子网一致；未设置时不信任任何代理头）。 |
 | `REDOCKER_SQLITE_SYNC` | `NORMAL`（默认）或 `FULL`。 |
+| `REDOCKER_EXTRA_REGISTRIES` | 可选：逗号分隔的额外上游 registry 主机名（不含端口）。 |
 | `DOCKER_HUB_FALLBACK_USER` / `DOCKER_HUB_FALLBACK_PAT` | 可选 Docker Hub 兜底账号，**默认关闭**。 |
+| `REDOCKER_UPSTREAM_OVERRIDES` | 仅测试用：JSON 覆盖上游端点。 |
+| `REDOCKER_ALLOW_PRIVATE_UPSTREAM` | 仅测试用：设为 `1` 允许私网/回环 HTTP 上游；生产保持关闭。 |
 
 ## 开发与测试
 

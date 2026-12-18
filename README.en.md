@@ -29,8 +29,8 @@ Create two records pointing at your server, for the zone hosting your `BASE_DOMA
 
 | Record | Type | Value |
 | --- | --- | --- |
-| `docker.mirror.example.com` | `A` (or `AAAA`) | your server IP |
-| `*.docker.mirror.example.com` | `A` (or `AAAA`) | your server IP |
+| `BASE_DOMAIN` (e.g. `docker.mirror.example.com`) | `A` (or `AAAA`) | your server IP |
+| `*.<BASE_DOMAIN>` (e.g. `*.docker.mirror.example.com`) | `A` (or `AAAA`) | your server IP |
 
 > The wildcard record backs the `*.BASE_DOMAIN` wildcard TLS certificate covering the apex, `admin.*`, and every mirror / passthrough subdomain.
 
@@ -48,7 +48,7 @@ Edit `deploy/.env.server` and at minimum fill in:
 - `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` — the initial admin created on first boot; change it after first login.
 
 > [!WARNING]
-> **Back up `REDOCKER_MASTER_KEY` separately from the SQLite database** (e.g. in a password manager). It is not stored in the DB; losing it makes encrypted data (such as user PATs) unrecoverable.
+> **Back up `REDOCKER_MASTER_KEY` separately from the SQLite database** (e.g. in a password manager). It is not stored in the DB; losing it makes encrypted data (such as user PATs) unrecoverable. `deploy/.env.server` holds plaintext secrets and the admin password — never commit it to version control.
 
 ### 3. Configure Caddy
 
@@ -99,6 +99,9 @@ docker pull docker.mirror.example.com/library/alpine:latest
 # Public GHCR / Quay / K8s (the first path segment is the registry):
 docker pull docker.mirror.example.com/ghcr.io/owner/public-image:tag
 docker pull docker.mirror.example.com/registry.k8s.io/pause:latest
+
+# Private GHCR (Mode A: managed PAT; personal or exact single-repo share key):
+docker pull docker.mirror.example.com/ghcr.io/owner/private-image:tag
 ```
 
 ### Public image mirror (registry-mirrors)
@@ -114,7 +117,7 @@ Add the mirror subdomain to `/etc/docker/daemon.json`:
 Then `sudo systemctl restart docker` and pull normally.
 
 > [!NOTE]
-> **Why `daemon.json` doesn't send your `docker login` credentials.** `registry-mirrors` is a **pull-through cache for Docker Hub (`docker.io`)**: the daemon treats the mirror as an anonymous upstream, rewrites only the public Docker Hub namespace onto the mirror host, and **never** forwards your registry credentials to it. For that reason mirror subdomains are, by construction, public-only — they have (and can receive) no private-registry credentials.
+> **Why `daemon.json` doesn't send your `docker login` credentials.** `registry-mirrors` is a **pull-through cache for Docker Hub (`docker.io`)**: the daemon treats the mirror as an anonymous upstream, rewrites only the public Docker Hub namespace onto the mirror host, and **never** forwards your registry login credentials to it. Mirror subdomains are therefore restricted to **public images** for security: they have no private-registry credentials and cannot receive any.
 
 ### Private GHCR (zero-custody passthrough)
 
@@ -136,7 +139,7 @@ scripts/backup-sqlite.sh \
   --out-dir /var/backups/redocker --keep 14
 ```
 
-To restore: stop the service, overwrite `redocker.db` in the `deploy_redocker_data` volume with a backup `.db` file, and restart.
+To restore: stop the service, overwrite `redocker.db` in the `deploy_redocker_data` volume with a backup `.db` file (also delete any stale `redocker.db-wal` / `redocker.db-shm`), and restart.
 
 > [!IMPORTANT]
 > The backup script uses SQLite's online backup API (`.backup`), so it is safe to run while the server writes in WAL mode — but **back up `REDOCKER_MASTER_KEY` separately**: it is not inside the `.db` file.
@@ -157,12 +160,12 @@ The Vercel mode is strictly stateless with **fail-closed** authentication env va
 | Variable | Meaning |
 | --- | --- |
 | `PROXY_AUTH_SECRET` | **Required** whenever `PROXY_TOKEN` / `PROXY_USERS` is set; at least **32 bytes** (e.g. `openssl rand -hex 32`). Never reuse `PROXY_TOKEN` or a user password; a missing/short secret fails closed with HTTP 500. |
-| `PROXY_TOKEN` or `PROXY_USERS` | Configure **at most one** (setting both fails closed). `PROXY_TOKEN` is a single shared password; `PROXY_USERS` is a `{"user":"password"}` JSON object. |
+| `PROXY_TOKEN` or `PROXY_USERS` | Configure **at most one** (setting both fails closed). `PROXY_TOKEN` is a single shared password (any non-empty username is accepted); `PROXY_USERS` is a `{"user":"password"}` JSON object. |
 | `BASE_DOMAIN` | Pins host routing to a base domain compiled into the core (e.g. `mirror.example.com`); when unset, the legacy subdomain heuristic remains. |
-| `AUTH_MODE` | `public` (or unset with no `PROXY_TOKEN`/`PROXY_USERS`) keeps the legacy public pull-through behavior. |
+| `AUTH_MODE` | `public` explicitly disables authentication and keeps the legacy public pull-through behavior; leaving it unset with no `PROXY_TOKEN`/`PROXY_USERS` also keeps public behavior. |
 | `ALLOW_AUTH_REDIRECT` | `1` allows HTTPS-only blob redirects in auth mode. |
 
-> With `PROXY_AUTH_SECRET` plus `PROXY_TOKEN`/`PROXY_USERS` present, the proxy becomes read-only authenticated mode: only `GET`/`HEAD` (plus `POST /v2/auth`) are allowed, and `/v2/auth` issues short-lived stateless `rdk1.` tokens.
+> With `PROXY_AUTH_SECRET` plus `PROXY_TOKEN`/`PROXY_USERS` present, the proxy becomes read-only authenticated mode: only `GET`/`HEAD` (plus `POST /v2/auth`) are allowed, and `/v2/auth` issues short-lived stateless `rdk1.` tokens. Other legacy variables (such as `DOCKER_USERNAME` / `DOCKER_PASSWORD`, `EXTRA_REGISTRIES`) are documented in `.env.example`.
 
 ## Configuration Reference
 
@@ -171,13 +174,16 @@ The Vercel mode is strictly stateless with **fail-closed** authentication env va
 | Variable | Meaning |
 | --- | --- |
 | `REDOCKER_LISTEN` | Listen address; keep `0.0.0.0:8787` inside the container. |
-| `REDOCKER_DB` | SQLite file path (default `/data/redocker.db`). |
+| `REDOCKER_DB` | SQLite file path (`.env.server.example` sets `/data/redocker.db`; the server falls back to `./redocker.db`, and the container `WORKDIR` is `/data`). |
 | `REDOCKER_BASE_DOMAIN` | Public base domain; **required**. |
 | `REDOCKER_MASTER_KEY` | 64-hex-char master key; **required**. |
 | `REDOCKER_INIT_ADMIN_USER` / `REDOCKER_INIT_ADMIN_PASS` | Initial admin on first boot. |
-| `REDOCKER_TRUSTED_PROXIES` | Only trust these proxies' `X-Forwarded-*` (default `172.30.0.0/24`). |
+| `REDOCKER_TRUSTED_PROXIES` | Only trust these proxies' `X-Forwarded-*` (`.env.server.example` sets `172.30.0.0/24`, matching the Compose subnet; when unset, no proxy headers are trusted). |
 | `REDOCKER_SQLITE_SYNC` | `NORMAL` (default) or `FULL`. |
+| `REDOCKER_EXTRA_REGISTRIES` | Optional: comma-separated extra upstream registry hostnames (no ports). |
 | `DOCKER_HUB_FALLBACK_USER` / `DOCKER_HUB_FALLBACK_PAT` | Optional Docker Hub fallback account; **off by default**. |
+| `REDOCKER_UPSTREAM_OVERRIDES` | Test-only: JSON upstream endpoint overrides. |
+| `REDOCKER_ALLOW_PRIVATE_UPSTREAM` | Test-only: set to `1` to allow private/loopback HTTP upstreams; keep off in production. |
 
 ## Development & Testing
 
