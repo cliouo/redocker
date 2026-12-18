@@ -1,0 +1,32 @@
+import {
+  "cliouo/redocker/core",
+  "daqing/sqlite",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/async/signal",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitstack/mooncrypt/kdf/argon2",
+  "moonbitstack/mooncrypt/spec",
+  "moonbitstack/moonseed/system",
+}
+
+supported_targets = "native"
+
+pkgtype(kind: "executable")
+
+options(
+  link: {
+    "native": {
+      "cc-link-flags": "-lsqlite3",
+    },
+  },
+)

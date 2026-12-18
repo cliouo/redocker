@@ -1,0 +1,96 @@
+# Self-hosted redocker v2 server + Caddy (automatic HTTPS via DNS-01).
+#
+# Quick start (run from the repository root):
+#   1. cp deploy/.env.server.example deploy/.env.server
+#      # edit secrets: REDOCKER_MASTER_KEY (openssl rand -hex 32), admin pass, ...
+#   2. cp deploy/Caddyfile.example deploy/Caddyfile
+#   3. Create deploy/.env for Compose interpolation (gitignored) with ONLY the
+#      two values Caddy needs:
+#        REDOCKER_BASE_DOMAIN=docker.mirror.example.com
+#        CF_API_TOKEN=your-cloudflare-dns-api-token
+#      (or export those two variables in your shell before running Compose)
+#   4. docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Relative paths in this file are resolved against this file's directory
+# (deploy/), so the build context is the repository root (`..`).
+
+services:
+  redocker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        # Optional toolchain pin; defaults to latest when unset.
+        MOONBIT_VERSION: ${MOONBIT_VERSION:-latest}
+    image: redocker-server:latest
+    restart: unless-stopped
+    # Server environment (including REDOCKER_MASTER_KEY) is loaded ONLY here.
+    env_file:
+      - .env.server
+    volumes:
+      - redocker_data:/data
+    networks:
+      - redocker-net
+    # Intentionally NO `ports:` mapping: port 8787 is never published to the
+    # host/public internet and is reachable only from Caddy on redocker-net.
+    expose:
+      - "8787"
+    healthcheck:
+      # Runtime image has bash but no curl/wget; send a raw HTTP/1.0 request
+      # to GET /healthz over bash's /dev/tcp and require a 200 status line.
+      test:
+        - CMD
+        - bash
+        - -c
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8787 || exit 1
+          printf 'GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+          IFS= read -r -t 3 status <&3 || exit 1
+          case "$$status" in *" 200"*) exit 0;; *) exit 1;; esac
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: deploy/Caddyfile.Dockerfile
+    image: redocker-caddy:latest
+    restart: unless-stopped
+    depends_on:
+      redocker:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # ONLY these two variables are passed to Caddy. In particular,
+      # REDOCKER_MASTER_KEY is never exposed to this container.
+      REDOCKER_BASE_DOMAIN: ${REDOCKER_BASE_DOMAIN:?set REDOCKER_BASE_DOMAIN in deploy/.env or your shell}
+      CF_API_TOKEN: ${CF_API_TOKEN:?set CF_API_TOKEN in deploy/.env or your shell}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - redocker-net
+
+volumes:
+  redocker_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  # Private bridge network for service-to-service traffic. It is deliberately
+  # NOT `internal: true`: both services still need outbound internet access
+  # (redocker -> upstream registries; caddy -> ACME + Cloudflare DNS API).
+  # Only Caddy publishes host ports.
+  redocker-net:
+    driver: bridge
+    ipam:
+      config:
+        # Fixed subnet so REDOCKER_TRUSTED_PROXIES=172.30.0.0/24 in
+        # deploy/.env.server.example trusts Caddy's X-Forwarded-* headers.
+        # Change both together if this subnet conflicts with your host.
+        - subnet: 172.30.0.0/24

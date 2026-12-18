@@ -1,0 +1,189 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "cliouo/redocker/core"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn aead_open(BytesView, BytesView, BytesView, BytesView) -> Bytes?
+
+pub fn aead_seal(BytesView, BytesView, BytesView, BytesView) -> Bytes
+
+pub fn build_www_authenticate(String, scope? : String?) -> String
+
+pub fn canonicalize_registry(String) -> String
+
+pub fn decide_upstream_policy(HostMode, KeyContext, String, String, Array[UserCredRecord], Bool) -> UpstreamCredPolicy
+
+pub fn decide_upstream_policy_multi(HostMode, KeyContext, String, Array[String], Array[UserCredRecord], Bool) -> UpstreamCredPolicy
+
+pub fn derive_subkey(BytesView, String) -> Bytes
+
+pub fn format_pull_scopes(Array[String]) -> Array[String]
+
+pub fn hmac_sha256(BytesView, BytesView) -> Bytes
+
+pub fn hmac_sha256_verify(BytesView, BytesView, BytesView) -> Bool
+
+pub fn is_allowed_v2_method(String, V2Route) -> Bool
+
+pub fn is_hop_by_hop_header(String) -> Bool
+
+pub fn is_valid_digest(StringView) -> Bool
+
+pub fn is_valid_dns_label(StringView) -> Bool
+
+pub fn is_valid_new_slug(String) -> Bool
+
+pub fn is_valid_reference(StringView) -> Bool
+
+pub fn is_valid_tag(StringView) -> Bool
+
+pub fn lookup_registry(String, extra_registries? : Array[String]) -> RegistrySpec?
+
+pub let max_scope_count : Int32
+
+pub let max_scope_total_len : Int32
+
+pub fn normalize_host(String) -> String?
+
+pub fn normalize_repo(String, pinned_registry? : String?, extra_registries? : Array[String]) -> Result[NormalizedRepo, RepoError]
+
+pub fn oci_error_json(String, String) -> String
+
+pub fn open_vercel_token(BytesView, String) -> Bytes?
+
+pub fn parse_extra_registries(String) -> Array[String]
+
+pub fn parse_host_mode(String, String) -> HostMode
+
+pub fn parse_scopes(Array[String], pinned_registry? : String?, extra_registries? : Array[String]) -> ParsedScopes
+
+pub fn parse_scopes_for_host(Array[String], HostMode, extra_registries? : Array[String]) -> ParsedScopes
+
+pub fn parse_v2_path(String, HostMode, extra_registries? : Array[String]) -> V2Route
+
+pub fn route_v2_request(String, String, HostMode, extra_registries? : Array[String]) -> V2Route
+
+pub fn seal_vercel_token(BytesView, BytesView, BytesView) -> String?
+
+pub fn sha256_hex(BytesView) -> String
+
+pub fn should_drop_request_header(String) -> Bool
+
+pub fn should_drop_response_header(String, Bool) -> Bool
+
+pub fn should_strip_on_cross_origin_redirect(String) -> Bool
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum HostMode {
+  Apex
+  Admin
+  MirrorSubdomain(slug~ : String)
+  PassthroughSubdomain(registry~ : String, slug~ : String)
+  Reserved
+  NotFound
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct KeyContext {
+  key_id : Int64
+  user_id : Int64
+  kind : KeyKind
+  enabled : Bool
+  owner_enabled : Bool
+  slug : String?
+  share_registry : String?
+  share_repository : String?
+  bound_upstream_cred_id : Int64?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum KeyKind {
+  Personal
+  Share
+  Mirror
+  Passthrough
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct NormalizedRepo {
+  registry : String
+  repo : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ParsedScopes {
+  LoginPing
+  PullRepos(registry~ : String, repos~ : Array[String])
+  ScopeError(ScopeErrorKind)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RegistrySpec {
+  canonical_host : String
+  api_base : String
+  token_url : String
+  service_name : String
+  allow_managed_private : Bool
+  allow_passthrough : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RepoError {
+  EmptyRepo
+  InvalidSegment(String)
+  DisallowedRegistry(String)
+  RegistryMismatch(expected~ : String, got~ : String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ScopeErrorKind {
+  TooManyScopes
+  ScopeTooLong
+  InvalidSyntax(String)
+  UnsupportedResourceType(String)
+  EmptyActions(String)
+  MixedRegistries(first~ : String, other~ : String)
+  DisallowedRegistry(String)
+  InvalidRepo(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UpstreamCredPolicy {
+  ClientPassthrough
+  ManagedCred(cred_id~ : Int64)
+  GlobalDockerHubFallback
+  Anonymous
+  Deny(code~ : String, reason~ : String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct UserCredRecord {
+  cred_id : Int64
+  user_id : Int64
+  registry : String
+  repo_prefix : String
+  enabled : Bool
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum V2Route {
+  Ping
+  Auth
+  Manifest(registry~ : String, repo~ : String, reference~ : String)
+  Blob(registry~ : String, repo~ : String, digest~ : String)
+  TagsList(registry~ : String, repo~ : String)
+  Referrers(registry~ : String, repo~ : String, digest~ : String)
+  RejectedMethod
+  DisallowedRegistry(host~ : String)
+  NotFound
+}
+
+// Type aliases
+
+// Traits
