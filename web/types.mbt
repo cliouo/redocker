@@ -1195,6 +1195,7 @@ pub fn key_kind_badge_class(kind : String) -> String {
 pub fn outcome_label(outcome : String) -> String {
   match outcome {
     "ok" => "成功 ok"
+    "not_found" => "未命中 404"
     "client_abort" => "客户端中止"
     "quota_exceeded" => "配额超限"
     "upstream_error" => "上游错误"
@@ -1207,6 +1208,7 @@ pub fn outcome_label(outcome : String) -> String {
 pub fn outcome_badge_class(outcome : String) -> String {
   match outcome {
     "ok" => "pill pill-ok"
+    "not_found" => "pill pill-neutral"
     "client_abort" => "pill pill-warn"
     "quota_exceeded" => "pill pill-danger"
     "upstream_error" => "pill pill-danger"

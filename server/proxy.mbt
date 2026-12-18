@@ -1643,6 +1643,8 @@ async fn handle_v2_proxy(
       let dur = now_ms() - start_ms
       let ev_outcome = if up_res.code < 400 {
         if is_head { "head_ok" } else { "not_modified" }
+      } else if up_res.code == 404 {
+        "not_found"
       } else {
         "upstream_error"
       }
