@@ -8,6 +8,7 @@ fn mk_key(
   share_registry~ : String? = None,
   share_repository~ : String? = None,
   bound_upstream_cred_id~ : Int64? = None,
+  bound_cred_owner_user_id~ : Int64? = None,
 ) -> @core.KeyContext {
   {
     key_id: 1L,
@@ -19,6 +20,7 @@ fn mk_key(
     share_registry,
     share_repository,
     bound_upstream_cred_id,
+    bound_cred_owner_user_id,
   }
 }
 
@@ -476,5 +478,217 @@ test "policy: Personal key longest prefix match, segment boundary, and cross-use
       true,
     ),
     @core.UpstreamCredPolicy::ManagedCred(cred_id=300L),
+  )
+}
+
+///|
+test "policy: normalize_repo_scope and repo_scope_matches org/* & multi-repo" {
+  // Reject bare wildcard and invalid rules
+  @test.assert_eq(@core.normalize_repo_scope("*"), None)
+  @test.assert_eq(@core.normalize_repo_scope("/*"), None)
+  @test.assert_eq(@core.normalize_repo_scope(""), None)
+  @test.assert_eq(@core.normalize_repo_scope("gameomen/*/*"), None)
+  @test.assert_eq(@core.normalize_repo_scope("gameomen/../secret"), None)
+  // Valid org/* and comma/newline lists
+  @test.assert_eq(
+    @core.normalize_repo_scope("GameOmen/*"),
+    Some("gameomen/*"),
+  )
+  @test.assert_eq(
+    @core.normalize_repo_scope(
+      "gameomen/gameomen-server,\n gameomen/tikhub-collector , gameomen/gameomen-server",
+    ),
+    Some("gameomen/gameomen-server,gameomen/tikhub-collector"),
+  )
+  // Boundary-checked org/* matching
+  @test.assert_eq(
+    @core.repo_scope_matches("gameomen/*", "gameomen/gameomen-server"),
+    true,
+  )
+  @test.assert_eq(
+    @core.repo_scope_matches("gameomen/*", "gameomen/gamepulse"),
+    true,
+  )
+  @test.assert_eq(
+    @core.repo_scope_matches("gameomen/*", "gameomen-evil/app"),
+    false,
+  )
+  @test.assert_eq(
+    @core.repo_scope_matches("gameomen/*", "cliouo/private"),
+    false,
+  )
+  @test.assert_eq(
+    @core.repo_scope_matches("gameomen/*", "gameomen"),
+    false,
+  )
+  // Multi-repo exact list matching
+  @test.assert_eq(
+    @core.repo_scope_matches(
+      "gameomen/gameomen-server,gameomen/gamepulse",
+      "gameomen/gamepulse",
+    ),
+    true,
+  )
+  @test.assert_eq(
+    @core.repo_scope_matches(
+      "gameomen/gameomen-server,gameomen/gamepulse",
+      "gameomen/crawler-server",
+    ),
+    false,
+  )
+  // Prefix containment
+  @test.assert_eq(@core.repo_scope_within_prefix("", "gameomen/*"), true)
+  @test.assert_eq(
+    @core.repo_scope_within_prefix("gameomen/", "gameomen/*"),
+    true,
+  )
+  @test.assert_eq(
+    @core.repo_scope_within_prefix("gameomen/", "otherorg/*"),
+    false,
+  )
+}
+
+///|
+test "policy: member CredGrantRecord allows zoomgod personal key to pull gameomen/*" {
+  let zoomgod_personal = mk_key(user_id=2L, kind=@core.KeyKind::Personal)
+  let grants : Array[@core.CredGrantRecord] = [
+    {
+      grant_id: 90L,
+      cred_id: 10L,
+      cred_owner_user_id: 1L,
+      cred_owner_enabled: true,
+      cred_enabled: true,
+      cred_registry: "ghcr.io",
+      cred_repo_prefix: "",
+      grantee_user_id: 2L,
+      registry: "ghcr.io",
+      repo_scope: "gameomen/*",
+      enabled: true,
+    },
+  ]
+  // zoomgod pulling gameomen/gameomen-server -> hits admin's granted cred 10 via grant 90
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      zoomgod_personal,
+      "ghcr.io",
+      "gameomen/gameomen-server",
+      [],
+      false,
+      granted_creds=grants,
+    ),
+    @core.UpstreamCredPolicy::GrantedCred(cred_id=10L, grant_id=90L),
+  )
+  // zoomgod pulling another private org -> Anonymous (NO admin PAT leak!)
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      zoomgod_personal,
+      "ghcr.io",
+      "cliouo/other-private",
+      [],
+      false,
+      granted_creds=grants,
+    ),
+    @core.UpstreamCredPolicy::Anonymous,
+  )
+  // zoomgod pulling public docker.io/library/nginx -> Anonymous/Fallback as usual
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      zoomgod_personal,
+      "docker.io",
+      "library/nginx",
+      [],
+      false,
+      granted_creds=grants,
+    ),
+    @core.UpstreamCredPolicy::Anonymous,
+  )
+  // If zoomgod has his OWN PAT for gameomen/, personal PAT takes precedence over grant
+  let zoomgod_own : Array[@core.UserCredRecord] = [
+    {
+      cred_id: 55L,
+      user_id: 2L,
+      registry: "ghcr.io",
+      repo_prefix: "gameomen",
+      enabled: true,
+    },
+  ]
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      zoomgod_personal,
+      "ghcr.io",
+      "gameomen/gameomen-server",
+      zoomgod_own,
+      false,
+      granted_creds=grants,
+    ),
+    @core.UpstreamCredPolicy::ManagedCred(cred_id=55L),
+  )
+  // Disabled cred owner -> grant ignored
+  let grants_owner_disabled : Array[@core.CredGrantRecord] = [
+    { ..grants[0], cred_owner_enabled: false },
+  ]
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      zoomgod_personal,
+      "ghcr.io",
+      "gameomen/gameomen-server",
+      [],
+      false,
+      granted_creds=grants_owner_disabled,
+    ),
+    @core.UpstreamCredPolicy::Anonymous,
+  )
+}
+
+///|
+test "policy: cross-user Share key with org/* scope and bound_cred_owner_user_id" {
+  let admin_creds : Array[@core.UserCredRecord] = [
+    {
+      cred_id: 10L,
+      user_id: 1L,
+      registry: "ghcr.io",
+      repo_prefix: "",
+      enabled: true,
+    },
+  ]
+  let share_for_zoomgod : @core.KeyContext = {
+    key_id: 500L,
+    user_id: 2L,
+    kind: @core.KeyKind::Share,
+    enabled: true,
+    owner_enabled: true,
+    slug: None,
+    share_registry: Some("ghcr.io"),
+    share_repository: Some("gameomen/*"),
+    bound_upstream_cred_id: Some(10L),
+    bound_cred_owner_user_id: Some(1L),
+  }
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      share_for_zoomgod,
+      "ghcr.io",
+      "gameomen/tikhub-collector",
+      admin_creds,
+      false,
+    ),
+    @core.UpstreamCredPolicy::ManagedCred(cred_id=10L),
+  )
+  @test.assert_eq(
+    @core.decide_upstream_policy(
+      @core.HostMode::Apex,
+      share_for_zoomgod,
+      "ghcr.io",
+      "other-org/app",
+      admin_creds,
+      false,
+    )
+    is @core.UpstreamCredPolicy::Deny(..),
+    true,
   )
 }

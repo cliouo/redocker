@@ -115,6 +115,10 @@ pub fn AccessKeyRow::to_key_context(
   self : AccessKeyRow,
   owner_enabled : Bool,
 ) -> @core.KeyContext {
+  let bound_owner : Int64? = match self.kind {
+    Share => Some(self.issued_by_user_id)
+    _ => None
+  }
   {
     key_id: self.id,
     user_id: self.user_id,
@@ -125,7 +129,24 @@ pub fn AccessKeyRow::to_key_context(
     share_registry: self.share_registry,
     share_repository: self.share_repository,
     bound_upstream_cred_id: self.bound_upstream_cred_id,
+    bound_cred_owner_user_id: bound_owner,
   }
+}
+
+///|
+#derive(Eq, @debug.Debug)
+pub(all) struct CredGrantRow {
+  id : Int64
+  upstream_cred_id : Int64
+  grantee_user_id : Int64
+  granted_by_id : Int64
+  registry : String
+  repo_scope : String
+  expires_at : Int64?
+  enabled : Bool
+  revoked_at : Int64?
+  created_at : Int64
+  updated_at : Int64
 }
 
 ///|
@@ -673,6 +694,24 @@ fn Db::init_schema(self : Db) -> Result[Unit, DbError] {
       #|  updated_at INTEGER NOT NULL
       #|);
     ),
+    (
+      #|CREATE TABLE IF NOT EXISTS upstream_cred_grants (
+      #|  id INTEGER PRIMARY KEY AUTOINCREMENT,
+      #|  upstream_cred_id INTEGER NOT NULL REFERENCES upstream_creds(id) ON DELETE RESTRICT,
+      #|  grantee_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      #|  granted_by_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      #|  registry TEXT NOT NULL,
+      #|  repo_scope TEXT NOT NULL,
+      #|  expires_at INTEGER,
+      #|  enabled INTEGER NOT NULL DEFAULT 1,
+      #|  revoked_at INTEGER,
+      #|  created_at INTEGER NOT NULL,
+      #|  updated_at INTEGER NOT NULL,
+      #|  CHECK (length(trim(repo_scope)) > 0)
+      #|);
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_cred_grants_grantee ON upstream_cred_grants(grantee_user_id, registry);",
+    "CREATE INDEX IF NOT EXISTS idx_cred_grants_cred ON upstream_cred_grants(upstream_cred_id);",
   ]
   for sql in ddls {
     match self.exec_checked(sql) {
@@ -1198,7 +1237,231 @@ pub fn Db::revoke_upstream_cred(
       Err(e) => return Err(e)
       Ok(_) => ()
     }
+    match
+      self.run_stmt(
+        "UPDATE upstream_cred_grants SET enabled = 0, revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE upstream_cred_id = ?;",
+        [Int64(now), Int64(now), Int64(cred_id)],
+      ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
     Ok(true)
+  })
+}
+
+// ============================================================================
+// Upstream Credential Grants CRUD (Admin -> Member scoped private repo grants)
+// ============================================================================
+
+///|
+fn row_to_cred_grant(stmt : @sqlite.Statement) -> CredGrantRow {
+  {
+    id: col_int64(stmt, 0),
+    upstream_cred_id: col_int64(stmt, 1),
+    grantee_user_id: col_int64(stmt, 2),
+    granted_by_id: col_int64(stmt, 3),
+    registry: col_string(stmt, 4),
+    repo_scope: col_string(stmt, 5),
+    expires_at: col_opt_int64(stmt, 6),
+    enabled: col_bool(stmt, 7),
+    revoked_at: col_opt_int64(stmt, 8),
+    created_at: col_int64(stmt, 9),
+    updated_at: col_int64(stmt, 10),
+  }
+}
+
+///|
+let cred_grant_select_cols : String = "id, upstream_cred_id, grantee_user_id, granted_by_id, registry, repo_scope, expires_at, enabled, revoked_at, created_at, updated_at"
+
+///|
+pub fn Db::create_cred_grant(
+  self : Db,
+  upstream_cred_id : Int64,
+  grantee_user_id : Int64,
+  granted_by_id : Int64,
+  registry : String,
+  repo_scope : String,
+  expires_at~ : Int64? = None,
+  now~ : Int64 = now_sec(),
+) -> Result[CredGrantRow, DbError] {
+  let norm_reg = @core.canonicalize_registry(registry)
+  let norm_scope = match @core.normalize_repo_scope(repo_scope) {
+    Some(s) => s
+    None =>
+      return Err({
+        code: 19,
+        message: "invalid repo_scope (use org/* or comma-separated org/repo)",
+      })
+  }
+  self.with_immediate_tx(() => {
+    match self.get_upstream_cred_by_id(upstream_cred_id) {
+      Ok(Some(c)) => {
+        if !c.enabled || c.revoked_at is Some(_) {
+          return Err({
+            code: 19,
+            message: "upstream credential is inactive or revoked",
+          })
+        }
+        if @core.canonicalize_registry(c.registry) != norm_reg {
+          return Err({
+            code: 19,
+            message: "grant registry does not match upstream credential registry",
+          })
+        }
+        if !@core.repo_scope_within_prefix(c.repo_prefix, norm_scope) {
+          return Err({
+            code: 19,
+            message: "grant repo_scope is outside upstream credential repo_prefix",
+          })
+        }
+      }
+      Ok(None) =>
+        return Err({ code: 19, message: "upstream credential does not exist" })
+      Err(e) => return Err(e)
+    }
+    match
+      self.run_stmt(
+        "INSERT INTO upstream_cred_grants (upstream_cred_id, grantee_user_id, granted_by_id, registry, repo_scope, expires_at, enabled, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, ?);",
+        [
+          Int64(upstream_cred_id),
+          Int64(grantee_user_id),
+          Int64(granted_by_id),
+          sql_text(norm_reg),
+          sql_text(norm_scope),
+          sql_opt_int64(expires_at),
+          Int64(now),
+          Int64(now),
+        ],
+      ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    let gid = self.raw.last_insert_rowid()
+    match self.get_cred_grant_by_id(gid) {
+      Ok(Some(row)) => Ok(row)
+      Ok(None) => Err({ code: 1, message: "inserted cred grant disappeared" })
+      Err(e) => Err(e)
+    }
+  })
+}
+
+///|
+pub fn Db::get_cred_grant_by_id(
+  self : Db,
+  grant_id : Int64,
+) -> Result[CredGrantRow?, DbError] {
+  self.query_one(
+    "SELECT " +
+    cred_grant_select_cols +
+    " FROM upstream_cred_grants WHERE id = ?;",
+    [Int64(grant_id)],
+    row_to_cred_grant,
+  )
+}
+
+///|
+pub fn Db::list_cred_grants(
+  self : Db,
+  grantee_user_id~ : Int64? = None,
+) -> Result[Array[CredGrantRow], DbError] {
+  match grantee_user_id {
+    Some(uid) =>
+      self.query_all(
+        "SELECT " +
+        cred_grant_select_cols +
+        " FROM upstream_cred_grants WHERE grantee_user_id = ? AND revoked_at IS NULL ORDER BY id DESC;",
+        [Int64(uid)],
+        row_to_cred_grant,
+      )
+    None =>
+      self.query_all(
+        "SELECT " +
+        cred_grant_select_cols +
+        " FROM upstream_cred_grants WHERE revoked_at IS NULL ORDER BY id DESC;",
+        [],
+        row_to_cred_grant,
+      )
+  }
+}
+
+///|
+/// Lists active, non-expired `CredGrantRecord` entries for `grantee_user_id`
+/// for `@core.decide_upstream_policy`.
+pub fn Db::list_active_grant_records_for_user(
+  self : Db,
+  grantee_user_id : Int64,
+  now~ : Int64 = now_sec(),
+) -> Result[Array[@core.CredGrantRecord], DbError] {
+  self.query_all(
+    "SELECT g.id, g.upstream_cred_id, c.user_id, u.enabled, u.revoked_at, c.enabled, c.revoked_at, c.registry, c.repo_prefix, g.grantee_user_id, g.registry, g.repo_scope, g.enabled, g.revoked_at, g.expires_at FROM upstream_cred_grants g JOIN upstream_creds c ON c.id = g.upstream_cred_id JOIN users u ON u.id = c.user_id WHERE g.grantee_user_id = ? AND g.revoked_at IS NULL ORDER BY g.id ASC;",
+    [Int64(grantee_user_id)],
+    stmt => {
+      let owner_enabled = col_bool(stmt, 3) && col_opt_int64(stmt, 4) is None
+      let cred_enabled = col_bool(stmt, 5) && col_opt_int64(stmt, 6) is None
+      let exp = col_opt_int64(stmt, 14)
+      let not_expired = match exp {
+        Some(t) => t > now
+        None => true
+      }
+      let grant_enabled = col_bool(stmt, 12) &&
+        col_opt_int64(stmt, 13) is None &&
+        not_expired
+      {
+        grant_id: col_int64(stmt, 0),
+        cred_id: col_int64(stmt, 1),
+        cred_owner_user_id: col_int64(stmt, 2),
+        cred_owner_enabled: owner_enabled,
+        cred_enabled,
+        cred_registry: col_string(stmt, 7),
+        cred_repo_prefix: col_string(stmt, 8),
+        grantee_user_id: col_int64(stmt, 9),
+        registry: col_string(stmt, 10),
+        repo_scope: col_string(stmt, 11),
+        enabled: grant_enabled,
+      }
+    },
+  )
+}
+
+///|
+pub fn Db::update_cred_grant_enabled(
+  self : Db,
+  grant_id : Int64,
+  enabled : Bool,
+  now~ : Int64 = now_sec(),
+) -> Result[CredGrantRow?, DbError] {
+  self.with_immediate_tx(() => {
+    match
+      self.run_stmt(
+        "UPDATE upstream_cred_grants SET enabled = ?, updated_at = ? WHERE id = ? AND revoked_at IS NULL;",
+        [Int64(if enabled { 1L } else { 0L }), Int64(now), Int64(grant_id)],
+      ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    if self.raw.changes() == 0 {
+      return Ok(None)
+    }
+    self.get_cred_grant_by_id(grant_id)
+  })
+}
+
+///|
+pub fn Db::revoke_cred_grant(
+  self : Db,
+  grant_id : Int64,
+  now~ : Int64 = now_sec(),
+) -> Result[Bool, DbError] {
+  self.with_immediate_tx(() => {
+    match
+      self.run_stmt(
+        "UPDATE upstream_cred_grants SET enabled = 0, revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE id = ?;",
+        [Int64(now), Int64(now), Int64(grant_id)],
+      ) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
+    Ok(self.raw.changes() > 0)
   })
 }
 
@@ -1261,10 +1524,12 @@ pub fn Db::create_access_key(
       }
       match self.get_upstream_cred_by_id(cid) {
         Ok(Some(c)) =>
-          if c.user_id != user_id || !c.enabled || c.revoked_at is Some(_) {
+          if (c.user_id != issued_by_user_id && c.user_id != user_id) ||
+            !c.enabled ||
+            c.revoked_at is Some(_) {
             return Err({
               code: 19,
-              message: "bound upstream cred must belong to owner and be active",
+              message: "bound upstream cred must belong to issuer/owner and be active",
             })
           }
         Ok(None) =>

@@ -14,9 +14,9 @@ pub fn build_www_authenticate(String, scope? : String?) -> String
 
 pub fn canonicalize_registry(String) -> String
 
-pub fn decide_upstream_policy(HostMode, KeyContext, String, String, Array[UserCredRecord], Bool) -> UpstreamCredPolicy
+pub fn decide_upstream_policy(HostMode, KeyContext, String, String, Array[UserCredRecord], Bool, granted_creds? : Array[CredGrantRecord]) -> UpstreamCredPolicy
 
-pub fn decide_upstream_policy_multi(HostMode, KeyContext, String, Array[String], Array[UserCredRecord], Bool) -> UpstreamCredPolicy
+pub fn decide_upstream_policy_multi(HostMode, KeyContext, String, Array[String], Array[UserCredRecord], Bool, granted_creds? : Array[CredGrantRecord]) -> UpstreamCredPolicy
 
 pub fn derive_subkey(BytesView, String) -> Bytes
 
@@ -50,6 +50,8 @@ pub fn normalize_host(String) -> String?
 
 pub fn normalize_repo(String, pinned_registry? : String?, extra_registries? : Array[String]) -> Result[NormalizedRepo, RepoError]
 
+pub fn normalize_repo_scope(String) -> String?
+
 pub fn oci_error_json(String, String) -> String
 
 pub fn open_vercel_token(BytesView, String) -> Bytes?
@@ -63,6 +65,10 @@ pub fn parse_scopes(Array[String], pinned_registry? : String?, extra_registries?
 pub fn parse_scopes_for_host(Array[String], HostMode, extra_registries? : Array[String]) -> ParsedScopes
 
 pub fn parse_v2_path(String, HostMode, extra_registries? : Array[String]) -> V2Route
+
+pub fn repo_scope_matches(String, String) -> Bool
+
+pub fn repo_scope_within_prefix(String, String) -> Bool
 
 pub fn route_v2_request(String, String, HostMode, extra_registries? : Array[String]) -> V2Route
 
@@ -79,6 +85,21 @@ pub fn should_strip_on_cross_origin_redirect(String) -> Bool
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct CredGrantRecord {
+  grant_id : Int64
+  cred_id : Int64
+  cred_owner_user_id : Int64
+  cred_owner_enabled : Bool
+  cred_enabled : Bool
+  cred_registry : String
+  cred_repo_prefix : String
+  grantee_user_id : Int64
+  registry : String
+  repo_scope : String
+  enabled : Bool
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum HostMode {
   Apex
@@ -100,6 +121,7 @@ pub(all) struct KeyContext {
   share_registry : String?
   share_repository : String?
   bound_upstream_cred_id : Int64?
+  bound_cred_owner_user_id : Int64?
 }
 
 #derive(Eq, @debug.Debug)
@@ -157,6 +179,7 @@ pub(all) enum ScopeErrorKind {
 pub(all) enum UpstreamCredPolicy {
   ClientPassthrough
   ManagedCred(cred_id~ : Int64)
+  GrantedCred(cred_id~ : Int64, grant_id~ : Int64)
   GlobalDockerHubFallback
   Anonymous
   Deny(code~ : String, reason~ : String)

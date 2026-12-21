@@ -168,6 +168,21 @@ pub fn Config::from_env_map(Map[String, String]) -> Result[Self, String]
 pub fn Config::is_trusted_proxy(Self, @socket.IpAddr) -> Bool
 pub fn Config::resolve_registry_spec(Self, String) -> @core.RegistrySpec?
 
+#derive(Eq, @debug.Debug)
+pub(all) struct CredGrantRow {
+  id : Int64
+  upstream_cred_id : Int64
+  grantee_user_id : Int64
+  granted_by_id : Int64
+  registry : String
+  repo_scope : String
+  expires_at : Int64?
+  enabled : Bool
+  revoked_at : Int64?
+  created_at : Int64
+  updated_at : Int64
+}
+
 pub struct CryptoKeys {
   k_cred : Bytes
   k_key_hmac : Bytes
@@ -188,6 +203,7 @@ pub fn Db::close(Self) -> Unit
 pub fn Db::count_users(Self) -> Result[Int64, DbError]
 pub fn Db::create_access_key(Self, CryptoKeys, Int64, Int64, @core.KeyKind, name? : String, login_username? : String?, login_secret? : String?, subdomain_slug? : String?, bound_upstream_cred_id? : Int64?, share_registry? : String?, share_repository? : String?, admin_quota_bytes? : Int64?, user_quota_bytes? : Int64?, expires_at? : Int64?, now? : Int64) -> Result[AccessKeyRow, DbError]
 pub fn Db::create_admin_session(Self, String, Int64, String, Int64, now? : Int64) -> Result[Unit, DbError]
+pub fn Db::create_cred_grant(Self, Int64, Int64, Int64, String, String, expires_at? : Int64?, now? : Int64) -> Result[CredGrantRow, DbError]
 pub fn Db::create_upstream_cred(Self, CryptoKeys, Int64, String, String, String, String, name? : String, now? : Int64) -> Result[UpstreamCredRow, DbError]
 pub fn Db::create_user(Self, String, String, role? : String, monthly_quota_bytes? : Int64?, total_quota_bytes? : Int64?, now? : Int64) -> Result[UserRow, DbError]
 pub fn Db::delete_admin_session(Self, String) -> Result[Unit, DbError]
@@ -200,6 +216,7 @@ pub fn Db::get_access_key_by_id(Self, Int64) -> Result[AccessKeyRow?, DbError]
 pub fn Db::get_access_key_by_login_username(Self, String) -> Result[AccessKeyRow?, DbError]
 pub fn Db::get_access_key_by_slug(Self, String) -> Result[AccessKeyRow?, DbError]
 pub fn Db::get_admin_session(Self, String, now? : Int64) -> Result[AdminSessionRow?, DbError]
+pub fn Db::get_cred_grant_by_id(Self, Int64) -> Result[CredGrantRow?, DbError]
 pub fn Db::get_overview_stats(Self, period? : String, user_id? : Int64?) -> Result[OverviewStats, DbError]
 pub fn Db::get_setting(Self, String) -> Result[String?, DbError]
 pub fn Db::get_today_bytes(Self, Int64, user_id? : Int64?) -> Result[Int64, DbError]
@@ -210,6 +227,8 @@ pub fn Db::get_user_by_username(Self, String) -> Result[UserRow?, DbError]
 pub fn Db::get_user_usage(Self, Int64, String) -> Result[UsageCounterRow?, DbError]
 pub fn Db::insert_pull_event(Self, PullEventMeta, now? : Int64) -> Result[Unit, DbError]
 pub fn Db::list_access_keys(Self, user_id? : Int64?) -> Result[Array[AccessKeyRow], DbError]
+pub fn Db::list_active_grant_records_for_user(Self, Int64, now? : Int64) -> Result[Array[@core.CredGrantRecord], DbError]
+pub fn Db::list_cred_grants(Self, grantee_user_id? : Int64?) -> Result[Array[CredGrantRow], DbError]
 pub fn Db::list_pull_events(Self, limit? : Int32, user_id? : Int64?) -> Result[Array[PullEventRow], DbError]
 pub fn Db::list_upstream_creds(Self, user_id? : Int64?) -> Result[Array[UpstreamCredRow], DbError]
 pub fn Db::list_user_cred_records(Self, Int64) -> Result[Array[@core.UserCredRecord], DbError]
@@ -221,12 +240,14 @@ pub fn Db::recover_stale_transfers(Self, now? : Int64) -> Result[Int32, DbError]
 pub fn Db::reserve_quota(Self, String, Int64, Int64, String, Int64, now? : Int64) -> ReserveResult
 pub fn Db::reserve_quota_chunked(Self, String, Int64, Int64, String, Int64, now? : Int64) -> ReserveResult
 pub fn Db::revoke_access_key(Self, Int64, now? : Int64) -> Result[Bool, DbError]
+pub fn Db::revoke_cred_grant(Self, Int64, now? : Int64) -> Result[Bool, DbError]
 pub fn Db::revoke_upstream_cred(Self, Int64, now? : Int64) -> Result[Bool, DbError]
 pub fn Db::revoke_user(Self, Int64, now? : Int64) -> Result[Bool, DbError]
 pub fn Db::rotate_upstream_cred_secret(Self, CryptoKeys, Int64, String, now? : Int64) -> Result[UpstreamCredRow?, DbError]
 pub fn Db::set_setting(Self, String, String, now? : Int64) -> Result[Unit, DbError]
 pub fn Db::settle_transfer(Self, String, Int64, String, PullEventMeta?, now? : Int64) -> Result[Bool, DbError]
 pub fn Db::update_access_key(Self, Int64, enabled? : Bool?, admin_quota_bytes? : Int64??, user_quota_bytes? : Int64??, expires_at? : Int64??, now? : Int64) -> Result[AccessKeyRow?, DbError]
+pub fn Db::update_cred_grant_enabled(Self, Int64, Bool, now? : Int64) -> Result[CredGrantRow?, DbError]
 pub fn Db::update_default_personal_key_secret(Self, CryptoKeys, Int64, String, String, now? : Int64) -> Result[Int64?, DbError]
 pub fn Db::update_user(Self, Int64, enabled? : Bool?, monthly_quota_bytes? : Int64??, total_quota_bytes? : Int64??, password_hash? : String?, now? : Int64) -> Result[UserRow?, DbError]
 
@@ -333,6 +354,7 @@ pub(all) struct TokenRecord {
   key_version : Int32
   cred_id : Int64?
   cred_version : Int32?
+  grant_id : Int64?
   host_mode : @core.HostMode
   registry : String
   allowed_repos : Array[String]
@@ -347,6 +369,7 @@ pub struct TokenStore {
   max_entries : Int32
 }
 pub fn TokenStore::evict_cred(Self, Int64) -> Unit
+pub fn TokenStore::evict_grant(Self, Int64) -> Unit
 pub fn TokenStore::evict_key(Self, Int64) -> Unit
 pub fn TokenStore::evict_user(Self, Int64) -> Unit
 pub fn TokenStore::issue(Self, TokenRecord, now? : Int64) -> String raise CryptoError

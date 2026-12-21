@@ -563,15 +563,6 @@ fn is_valid_repo_prefix(prefix : String) -> Bool {
 }
 
 ///|
-fn repo_matches_prefix(prefix : String, target_repo : String) -> Bool {
-  let clean = prefix.trim(chars="/").to_owned()
-  if clean.is_empty() {
-    return true
-  }
-  target_repo == clean || target_repo.has_prefix((clean + "/")[:])
-}
-
-///|
 fn generate_prefixed_hex_id(
   prefix : String,
   num_bytes : Int32,
@@ -1390,9 +1381,9 @@ async fn handle_admin_create_key(
       if requested_uid is None {
         target_user_id = cred.user_id
       }
-      if cred.user_id != target_user_id {
+      if cred.user_id != actor.id && cred.user_id != target_user_id {
         send_admin_error(
-          conn, false, is_https, 400, "bound upstream credential must belong to the target key owner",
+          conn, false, is_https, 400, "bound upstream credential must belong to the issuing admin or target user",
         )
         return
       }
@@ -1410,7 +1401,7 @@ async fn handle_admin_create_key(
         json_non_empty_str(
           obj, ["share_repository", "shareRepository", "repository"],
         ) {
-        Some(r) => r.trim(chars="/").to_owned()
+        Some(r) => r.trim(chars=" \t\r\n").to_owned()
         None => {
           send_admin_error(
             conn, false, is_https, 400, "share key requires share_repository",
@@ -1433,21 +1424,16 @@ async fn handle_admin_create_key(
         )
         return
       }
-      let norm_repo = match
-        @core.normalize_repo(
-          raw_repo,
-          pinned_registry=Some(spec.canonical_host),
-          extra_registries=state.extra_registries,
-        ) {
-        Ok(n) => n.repo
-        Err(_) => {
+      let norm_repo = match @core.normalize_repo_scope(raw_repo) {
+        Some(s) => s
+        None => {
           send_admin_error(
-            conn, false, is_https, 400, "invalid share_repository format",
+            conn, false, is_https, 400, "invalid share_repository format (use org/repo, org/*, or comma-separated list; bare * is forbidden)",
           )
           return
         }
       }
-      if !repo_matches_prefix(cred.repo_prefix, norm_repo) {
+      if !@core.repo_scope_within_prefix(cred.repo_prefix, norm_repo) {
         send_admin_error(
           conn, false, is_https, 400, "share_repository is outside bound upstream credential repo_prefix",
         )
@@ -2723,6 +2709,374 @@ async fn handle_admin_put_settings(
 ///|
 /// Handles all HTTP requests routed to `admin.<BASE_DOMAIN>`:
 /// embedded Rabbita SPA assets (no auth required) and authenticated REST API.
+// ============================================================================
+// Upstream Credential Grants Endpoints (`/api/cred-grants`)
+// ============================================================================
+
+///|
+fn cred_grant_to_json(
+  g : CredGrantRow,
+  users_map : Map[Int64, String],
+  creds_map : Map[Int64, (String, Int64)],
+) -> Json {
+  let grantee_name = users_map.get(g.grantee_user_id).unwrap_or("")
+  let granted_by_name = users_map.get(g.granted_by_id).unwrap_or("")
+  let (cred_name, cred_owner_name) = match creds_map.get(g.upstream_cred_id) {
+    Some((cn, owner_id)) => (cn, users_map.get(owner_id).unwrap_or(""))
+    None => ("", "")
+  }
+  Json::object(
+    Map([
+      ("id", i64_json(g.id)),
+      ("upstream_cred_id", i64_json(g.upstream_cred_id)),
+      ("cred_name", Json::string(cred_name)),
+      ("cred_owner_username", Json::string(cred_owner_name)),
+      ("grantee_user_id", i64_json(g.grantee_user_id)),
+      ("grantee_username", Json::string(grantee_name)),
+      ("granted_by_id", i64_json(g.granted_by_id)),
+      ("granted_by_username", Json::string(granted_by_name)),
+      ("registry", Json::string(g.registry)),
+      ("repo_scope", Json::string(g.repo_scope)),
+      ("expires_at", opt_ts_json(g.expires_at)),
+      ("enabled", Json::boolean(g.enabled)),
+      ("created_at", Json::string(unix_sec_to_iso8601(g.created_at))),
+      ("updated_at", Json::string(unix_sec_to_iso8601(g.updated_at))),
+    ]),
+  )
+}
+
+///|
+fn build_cred_meta_map(db : Db) -> Map[Int64, (String, Int64)] {
+  let m : Map[Int64, (String, Int64)] = Map([])
+  match db.list_upstream_creds() {
+    Ok(creds) =>
+      for c in creds {
+        m[c.id] = (c.name, c.user_id)
+      }
+    Err(_) => ()
+  }
+  m
+}
+
+///|
+async fn handle_admin_list_cred_grants(
+  state : AppState,
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  is_https : Bool,
+) -> Unit {
+  let is_head = req.meth is Head
+  let (_session, actor) = match authenticate_session(state, req, is_https) {
+    Ok(p) => p
+    Err((code, msg)) => {
+      send_admin_error(conn, is_head, is_https, code, msg)
+      return
+    }
+  }
+  let filter_uid : Int64? = if actor.role == "admin" {
+    None
+  } else {
+    Some(actor.id)
+  }
+  let rows = match state.db.list_cred_grants(grantee_user_id=filter_uid) {
+    Ok(r) => r
+    Err(_) => {
+      send_admin_error(conn, is_head, is_https, 503, "database error")
+      return
+    }
+  }
+  let users_map = build_username_map(state.db)
+  let creds_map = build_cred_meta_map(state.db)
+  let items : Array[Json] = []
+  for g in rows {
+    items.push(cred_grant_to_json(g, users_map, creds_map))
+  }
+  send_admin_json(
+    conn,
+    is_head,
+    is_https,
+    200,
+    Json::object(Map([("grants", Json::array(items))])),
+  )
+}
+
+///|
+async fn handle_admin_create_cred_grant(
+  state : AppState,
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  scheme : String,
+  is_https : Bool,
+) -> Unit {
+  let (_session, actor) = match
+    verify_mutating_request(state, req, scheme, is_https) {
+    Ok(p) => p
+    Err((code, msg)) => {
+      send_admin_error(conn, false, is_https, code, msg)
+      return
+    }
+  }
+  if actor.role != "admin" {
+    send_admin_error(conn, false, is_https, 403, "admin role required")
+    return
+  }
+  let obj = match read_json_object(conn) {
+    Ok(m) => m
+    Err((code, msg)) => {
+      send_admin_error(conn, false, is_https, code, msg)
+      return
+    }
+  }
+  let cred_id = match
+    json_opt_i64(obj, ["upstream_cred_id", "cred_id", "upstreamCredId"]) {
+    Some(id) if id > 0L => id
+    _ => {
+      send_admin_error(
+        conn, false, is_https, 400, "upstream_cred_id is required",
+      )
+      return
+    }
+  }
+  let grantee_uid = match
+    json_opt_i64(obj, ["grantee_user_id", "user_id", "granteeUserId"]) {
+    Some(id) if id > 0L => id
+    _ => {
+      send_admin_error(
+        conn, false, is_https, 400, "grantee_user_id is required",
+      )
+      return
+    }
+  }
+  let cred = match state.db.get_upstream_cred_by_id(cred_id) {
+    Err(_) => {
+      send_admin_error(conn, false, is_https, 503, "database error")
+      return
+    }
+    Ok(None) => {
+      send_admin_error(
+        conn, false, is_https, 404, "upstream credential not found",
+      )
+      return
+    }
+    Ok(Some(c)) => c
+  }
+  if !cred.enabled || cred.revoked_at is Some(_) {
+    send_admin_error(
+      conn, false, is_https, 400, "upstream credential is inactive or revoked",
+    )
+    return
+  }
+  match state.db.get_user_by_id(grantee_uid) {
+    Err(_) => {
+      send_admin_error(conn, false, is_https, 503, "database error")
+      return
+    }
+    Ok(None) => {
+      send_admin_error(conn, false, is_https, 404, "grantee user not found")
+      return
+    }
+    Ok(Some(u)) =>
+      if u.revoked_at is Some(_) {
+        send_admin_error(
+          conn, false, is_https, 400, "grantee user is revoked",
+        )
+        return
+      }
+  }
+  let raw_reg = match json_non_empty_str(obj, ["registry"]) {
+    Some(r) => r
+    None => cred.registry
+  }
+  let spec = match state.resolve_registry_spec(raw_reg) {
+    Some(s) if s.allow_managed_private => s
+    _ => {
+      send_admin_error(
+        conn, false, is_https, 400, "registry does not support managed private credentials",
+      )
+      return
+    }
+  }
+  if @core.canonicalize_registry(cred.registry) != spec.canonical_host {
+    send_admin_error(
+      conn, false, is_https, 400, "registry does not match upstream credential registry",
+    )
+    return
+  }
+  let raw_scope = match
+    json_non_empty_str(obj, ["repo_scope", "repoScope", "scope"]) {
+    Some(s) => s
+    None => {
+      send_admin_error(conn, false, is_https, 400, "repo_scope is required")
+      return
+    }
+  }
+  let norm_scope = match @core.normalize_repo_scope(raw_scope) {
+    Some(s) => s
+    None => {
+      send_admin_error(
+        conn, false, is_https, 400, "invalid repo_scope (use org/* or comma-separated org/repo; bare * is forbidden)",
+      )
+      return
+    }
+  }
+  if !@core.repo_scope_within_prefix(cred.repo_prefix, norm_scope) {
+    send_admin_error(
+      conn, false, is_https, 400, "repo_scope is outside upstream credential repo_prefix",
+    )
+    return
+  }
+  let now = now_sec()
+  let expires_at : Int64? = match
+    json_opt_i64(obj, ["expires_in_seconds", "expiresInSeconds", "ttl_seconds"]) {
+    Some(secs) if secs > 0L => Some(now + secs)
+    Some(_) => {
+      send_admin_error(
+        conn, false, is_https, 400, "expires_in_seconds must be positive",
+      )
+      return
+    }
+    None =>
+      match json_opt_i64(obj, ["expires_at", "expiresAt"]) {
+        Some(ts) if ts > 0L => Some(ts)
+        _ => None
+      }
+  }
+  let row = match
+    state.db.create_cred_grant(
+      cred_id,
+      grantee_uid,
+      actor.id,
+      spec.canonical_host,
+      norm_scope,
+      expires_at~,
+      now~,
+    ) {
+    Ok(r) => r
+    Err(e) => {
+      send_admin_error(conn, false, is_https, 400, e.message)
+      return
+    }
+  }
+  let users_map = build_username_map(state.db)
+  let creds_map = build_cred_meta_map(state.db)
+  send_admin_json(
+    conn,
+    false,
+    is_https,
+    201,
+    Json::object(
+      Map([("grant", cred_grant_to_json(row, users_map, creds_map))]),
+    ),
+  )
+}
+
+///|
+async fn handle_admin_patch_cred_grant(
+  state : AppState,
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  grant_id : Int64,
+  scheme : String,
+  is_https : Bool,
+) -> Unit {
+  let (_session, actor) = match
+    verify_mutating_request(state, req, scheme, is_https) {
+    Ok(p) => p
+    Err((code, msg)) => {
+      send_admin_error(conn, false, is_https, code, msg)
+      return
+    }
+  }
+  if actor.role != "admin" {
+    send_admin_error(conn, false, is_https, 403, "admin role required")
+    return
+  }
+  let obj = match read_json_object(conn) {
+    Ok(m) => m
+    Err((code, msg)) => {
+      send_admin_error(conn, false, is_https, code, msg)
+      return
+    }
+  }
+  let enabled = match obj.get("enabled") {
+    Some(True) => true
+    Some(False) => false
+    _ => {
+      send_admin_error(conn, false, is_https, 400, "enabled boolean is required")
+      return
+    }
+  }
+  let updated = match state.db.update_cred_grant_enabled(grant_id, enabled) {
+    Err(_) => {
+      send_admin_error(conn, false, is_https, 503, "database error")
+      return
+    }
+    Ok(None) => {
+      send_admin_error(conn, false, is_https, 404, "credential grant not found")
+      return
+    }
+    Ok(Some(g)) => g
+  }
+  if !enabled {
+    state.token_store.evict_grant(grant_id)
+  }
+  let users_map = build_username_map(state.db)
+  let creds_map = build_cred_meta_map(state.db)
+  send_admin_json(
+    conn,
+    false,
+    is_https,
+    200,
+    Json::object(
+      Map([("grant", cred_grant_to_json(updated, users_map, creds_map))]),
+    ),
+  )
+}
+
+///|
+async fn handle_admin_delete_cred_grant(
+  state : AppState,
+  req : @http.RequestHeader,
+  conn : @http.ServerConnection,
+  grant_id : Int64,
+  scheme : String,
+  is_https : Bool,
+) -> Unit {
+  let (_session, actor) = match
+    verify_mutating_request(state, req, scheme, is_https) {
+    Ok(p) => p
+    Err((code, msg)) => {
+      send_admin_error(conn, false, is_https, code, msg)
+      return
+    }
+  }
+  if actor.role != "admin" {
+    send_admin_error(conn, false, is_https, 403, "admin role required")
+    return
+  }
+  match state.db.revoke_cred_grant(grant_id) {
+    Err(_) => {
+      send_admin_error(conn, false, is_https, 503, "database error")
+      return
+    }
+    Ok(false) => {
+      send_admin_error(conn, false, is_https, 404, "credential grant not found")
+      return
+    }
+    Ok(true) => {
+      state.token_store.evict_grant(grant_id)
+      send_admin_json(
+        conn,
+        false,
+        is_https,
+        200,
+        Json::object(Map([("ok", Json::boolean(true))])),
+      )
+    }
+  }
+}
+
+///|
 pub async fn handle_admin_request(
   state : AppState,
   req : @http.RequestHeader,
@@ -2836,6 +3190,22 @@ pub async fn handle_admin_request(
         match req.meth {
           Get | Head => handle_admin_list_creds(state, req, conn, is_https)
           Post => handle_admin_create_cred(state, req, conn, scheme, is_https)
+          _ =>
+            send_admin_error(
+              conn,
+              is_head,
+              is_https,
+              405,
+              "method not allowed",
+              extra=[("Allow", "GET, HEAD, POST")],
+            )
+        }
+      "/api/cred-grants" =>
+        match req.meth {
+          Get | Head =>
+            handle_admin_list_cred_grants(state, req, conn, is_https)
+          Post =>
+            handle_admin_create_cred_grant(state, req, conn, scheme, is_https)
           _ =>
             send_admin_error(
               conn,
@@ -2962,6 +3332,40 @@ pub async fn handle_admin_request(
                   405,
                   "method not allowed",
                   extra=[("Allow", "DELETE")],
+                )
+            }
+            return
+          }
+          None => ()
+        }
+        match pathname.strip_prefix("/api/cred-grants/") {
+          Some(id_raw) => {
+            let grant_id = match parse_path_id(id_raw) {
+              Some(id) => id
+              None => {
+                send_admin_error(
+                  conn, is_head, is_https, 400, "invalid grant id",
+                )
+                return
+              }
+            }
+            match req.meth {
+              Patch =>
+                handle_admin_patch_cred_grant(
+                  state, req, conn, grant_id, scheme, is_https,
+                )
+              Delete =>
+                handle_admin_delete_cred_grant(
+                  state, req, conn, grant_id, scheme, is_https,
+                )
+              _ =>
+                send_admin_error(
+                  conn,
+                  is_head,
+                  is_https,
+                  405,
+                  "method not allowed",
+                  extra=[("Allow", "PATCH, DELETE")],
                 )
             }
             return

@@ -987,6 +987,7 @@ async fn handle_v2_auth(
           key_version: key_row.version,
           cred_id: None,
           cred_version: None,
+          grant_id: None,
           host_mode,
           registry: "",
           allowed_repos: [],
@@ -1046,6 +1047,47 @@ async fn handle_v2_auth(
           return
         }
       }
+      // For cross-user Share keys (admin -> member), also include the bound
+      // credential record if its owner account is active.
+      if key_row.kind is Share {
+        match key_row.bound_upstream_cred_id {
+          Some(cid) => {
+            let mut already = false
+            for uc in user_creds {
+              if uc.cred_id == cid {
+                already = true
+              }
+            }
+            if !already {
+              match state.db.get_upstream_cred_by_id(cid) {
+                Ok(Some(bc)) => {
+                  let owner_active = match state.db.get_user_by_id(bc.user_id) {
+                    Ok(Some(ou)) => ou.enabled && ou.revoked_at is None
+                    _ => false
+                  }
+                  user_creds.push({
+                    cred_id: bc.id,
+                    user_id: bc.user_id,
+                    registry: bc.registry,
+                    repo_prefix: bc.repo_prefix,
+                    enabled: bc.enabled && bc.revoked_at is None && owner_active,
+                  })
+                }
+                _ => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      let granted_creds = match
+        state.db.list_active_grant_records_for_user(user_row.id, now~) {
+        Ok(list) => list
+        Err(_) => {
+          send_oci_error(conn, false, 503, "UNAVAILABLE", "database error")
+          return
+        }
+      }
       let key_ctx = key_row.to_key_context(
         user_row.enabled && user_row.revoked_at is None,
       )
@@ -1056,10 +1098,13 @@ async fn handle_v2_auth(
         repos,
         user_creds,
         state.config.dockerhub_fallback is Some(_),
+        granted_creds~,
       )
       let mut upstream_basic : String? = None
       let mut bound_cred_id : Int64? = None
       let mut bound_cred_version : Int32? = None
+      let mut bound_grant_id : Int64? = None
+      let mut grant_expires_at : Int64? = None
       match policy {
         Deny(code~, reason~) => {
           let st : Int32 = if code == "UNAUTHORIZED" { 401 } else { 403 }
@@ -1084,7 +1129,18 @@ async fn handle_v2_auth(
             }
             Ok(Some(c)) => c
           }
-          if cred_row.user_id != user_row.id ||
+          let allowed_owner = cred_row.user_id == user_row.id ||
+            (key_row.kind is Share && cred_row.user_id == key_row.issued_by_user_id)
+          let owner_active = if cred_row.user_id == user_row.id {
+            true
+          } else {
+            match state.db.get_user_by_id(cred_row.user_id) {
+              Ok(Some(ou)) => ou.enabled && ou.revoked_at is None
+              _ => false
+            }
+          }
+          if !allowed_owner ||
+            !owner_active ||
             !cred_row.enabled ||
             cred_row.revoked_at is Some(_) {
             send_oci_error(
@@ -1112,6 +1168,87 @@ async fn handle_v2_auth(
           upstream_basic = Some(encode_basic_auth(cred_row.username, pat))
           bound_cred_id = Some(cred_row.id)
           bound_cred_version = Some(cred_row.version)
+        }
+        GrantedCred(cred_id~, grant_id~) => {
+          let grant_row = match state.db.get_cred_grant_by_id(grant_id) {
+            Err(_) => {
+              send_oci_error(conn, false, 503, "UNAVAILABLE", "database error")
+              return
+            }
+            Ok(None) => {
+              send_oci_error(
+                conn,
+                false,
+                403,
+                "DENIED",
+                "credential grant unavailable",
+              )
+              return
+            }
+            Ok(Some(g)) => g
+          }
+          if !grant_row.enabled ||
+            grant_row.revoked_at is Some(_) ||
+            grant_row.grantee_user_id != user_row.id ||
+            grant_row.upstream_cred_id != cred_id {
+            send_oci_error(
+              conn,
+              false,
+              403,
+              "DENIED",
+              "credential grant disabled or revoked",
+            )
+            return
+          }
+          let cred_row = match state.db.get_upstream_cred_by_id(cred_id) {
+            Err(_) => {
+              send_oci_error(conn, false, 503, "UNAVAILABLE", "database error")
+              return
+            }
+            Ok(None) => {
+              send_oci_error(
+                conn,
+                false,
+                403,
+                "DENIED",
+                "granted upstream credential unavailable",
+              )
+              return
+            }
+            Ok(Some(c)) => c
+          }
+          let owner_active = match state.db.get_user_by_id(cred_row.user_id) {
+            Ok(Some(ou)) => ou.enabled && ou.revoked_at is None
+            _ => false
+          }
+          if !owner_active || !cred_row.enabled || cred_row.revoked_at is Some(_) {
+            send_oci_error(
+              conn,
+              false,
+              403,
+              "DENIED",
+              "granted upstream credential revoked or disabled",
+            )
+            return
+          }
+          let pat = match decrypt_active_upstream_cred(state.crypto, cred_row) {
+            Some(p) => p
+            None => {
+              send_oci_error(
+                conn,
+                false,
+                500,
+                "UNKNOWN",
+                "failed to decrypt granted upstream credential",
+              )
+              return
+            }
+          }
+          upstream_basic = Some(encode_basic_auth(cred_row.username, pat))
+          bound_cred_id = Some(cred_row.id)
+          bound_cred_version = Some(cred_row.version)
+          bound_grant_id = Some(grant_row.id)
+          grant_expires_at = grant_row.expires_at
         }
         GlobalDockerHubFallback =>
           match state.config.dockerhub_fallback {
@@ -1144,11 +1281,17 @@ async fn handle_v2_auth(
           }
         }
       }
+      let effective_exp : Int64? = match (key_row.expires_at, grant_expires_at) {
+        (Some(a), Some(b)) => Some(if a < b { a } else { b })
+        (Some(a), None) => Some(a)
+        (None, Some(b)) => Some(b)
+        (None, None) => None
+      }
       let final_ttl = match
-        clamp_token_ttl(upstream_ttl, key_row.expires_at, now) {
+        clamp_token_ttl(upstream_ttl, effective_exp, now) {
         Some(t) => t
         None => {
-          send_oci_error(conn, false, 401, "UNAUTHORIZED", "access key expired")
+          send_oci_error(conn, false, 401, "UNAUTHORIZED", "access key or grant expired")
           return
         }
       }
@@ -1159,6 +1302,7 @@ async fn handle_v2_auth(
           key_version: key_row.version,
           cred_id: bound_cred_id,
           cred_version: bound_cred_version,
+          grant_id: bound_grant_id,
           host_mode,
           registry,
           allowed_repos: repos,
