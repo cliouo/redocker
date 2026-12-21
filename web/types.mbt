@@ -121,6 +121,23 @@ pub(all) struct UpstreamCred {
 
 ///|
 #derive(Eq, @debug.Debug)
+pub(all) struct CredGrant {
+  id : Int64
+  upstream_cred_id : Int64
+  cred_name : String
+  cred_owner_username : String
+  grantee_user_id : Int64
+  grantee_username : String
+  granted_by_username : String
+  registry : String
+  repo_scope : String
+  expires_at : String?
+  enabled : Bool
+  created_at : String
+}
+
+///|
+#derive(Eq, @debug.Debug)
 pub(all) struct TestCredResult {
   ok : Bool
   status_code : Int32
@@ -677,6 +694,91 @@ pub fn decode_upstream_cred_wrapper(
     Some(c) => decode_upstream_cred(c)
     None => decode_upstream_cred(json)
   }
+}
+
+///|
+pub fn decode_cred_grant(json : Json) -> Result[CredGrant, String] {
+  let m = match expect_object(json, "cred_grant") {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  Ok({
+    id: obj_i64(m, "id"),
+    upstream_cred_id: obj_i64(m, "upstream_cred_id"),
+    cred_name: obj_str(m, "cred_name"),
+    cred_owner_username: obj_str(m, "cred_owner_username"),
+    grantee_user_id: obj_i64(m, "grantee_user_id"),
+    grantee_username: obj_str(m, "grantee_username"),
+    granted_by_username: obj_str(m, "granted_by_username"),
+    registry: obj_str(m, "registry"),
+    repo_scope: obj_str(m, "repo_scope"),
+    expires_at: obj_opt_str(m, "expires_at"),
+    enabled: obj_bool(m, "enabled", true),
+    created_at: obj_str(m, "created_at"),
+  })
+}
+
+///|
+pub fn decode_cred_grants_list(
+  raw : String,
+) -> Result[Array[CredGrant], String] {
+  let json = match parse_json_preserve(raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let m = match expect_object(json, "cred_grants") {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  let out : Array[CredGrant] = []
+  match obj_get(m, "grants") {
+    Some(Array(items)) =>
+      for item in items {
+        match decode_cred_grant(item) {
+          Ok(g) => out.push(g)
+          Err(e) => return Err(e)
+        }
+      }
+    _ => ()
+  }
+  Ok(out)
+}
+
+///|
+pub fn decode_cred_grant_wrapper(raw : String) -> Result[CredGrant, String] {
+  let json = match parse_json_preserve(raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let m = match expect_object(json, "cred_grant_response") {
+    Ok(m) => m
+    Err(e) => return Err(e)
+  }
+  match obj_get(m, "grant") {
+    Some(g) => decode_cred_grant(g)
+    None => decode_cred_grant(json)
+  }
+}
+
+///|
+pub fn encode_create_cred_grant_payload(
+  upstream_cred_id~ : Int64,
+  grantee_user_id~ : Int64,
+  registry~ : String,
+  repo_scope~ : String,
+  expires_in_seconds~ : Int64? = None,
+) -> String {
+  let m : Map[String, Json] = Map([
+    ("upstream_cred_id", Json::number(upstream_cred_id.to_double())),
+    ("grantee_user_id", Json::number(grantee_user_id.to_double())),
+    ("registry", Json::string(registry)),
+    ("repo_scope", Json::string(repo_scope)),
+  ])
+  match expires_in_seconds {
+    Some(s) => m["expires_in_seconds"] = Json::number(s.to_double())
+    None => ()
+  }
+  Json::object(m).stringify()
 }
 
 ///|

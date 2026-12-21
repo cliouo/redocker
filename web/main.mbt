@@ -103,6 +103,18 @@ pub(all) struct ShareWizardForm {
 
 ///|
 #derive(Eq, @debug.Debug)
+pub(all) struct CredGrantForm {
+  cred_id_str : String
+  grantee_user_id_str : String
+  registry : String
+  repo_scope : String
+  ttl_preset : KeyPresetTtl
+  submitting : Bool
+  error : String
+}
+
+///|
+#derive(Eq, @debug.Debug)
 pub(all) struct UserCreateForm {
   username : String
   password : String
@@ -171,6 +183,12 @@ pub(all) struct Model {
   cred_form : CredCreateForm
   testing_cred_id : Int64?
   cred_test_results : Map[Int64, TestCredResult]
+  // Member credential grants (admin grants PAT org/* access to member)
+  grants : Array[CredGrant]
+  loading_grants : Bool
+  grants_error : String
+  grant_form : CredGrantForm
+  grant_action_busy_id : Int64?
   // Admin data
   users : Array[UserInfo]
   loading_users : Bool
@@ -239,6 +257,19 @@ pub fn initial_share_form() -> ShareWizardForm {
 }
 
 ///|
+pub fn initial_grant_form() -> CredGrantForm {
+  {
+    cred_id_str: "",
+    grantee_user_id_str: "",
+    registry: "ghcr.io",
+    repo_scope: "",
+    ttl_preset: Forever,
+    submitting: false,
+    error: "",
+  }
+}
+
+///|
 pub fn initial_user_form() -> UserCreateForm {
   {
     username: "",
@@ -293,6 +324,11 @@ pub fn initial_model() -> Model {
     cred_form: initial_cred_form(),
     testing_cred_id: None,
     cred_test_results: Map([]),
+    grants: [],
+    loading_grants: false,
+    grants_error: "",
+    grant_form: initial_grant_form(),
+    grant_action_busy_id: None,
     users: [],
     loading_users: false,
     users_error: "",
@@ -378,6 +414,19 @@ pub(all) enum Msg {
   SetShareCustomQuota(String)
   SubmitShareWizard
   ShareKeyCreated(ApiOutcome[CreateKeyResult])
+  // Admin & Member: upstream credential grants
+  GrantsLoaded(ApiOutcome[Array[CredGrant]])
+  SetGrantCredId(String)
+  SetGrantGranteeUserId(String)
+  SetGrantRegistry(String)
+  SetGrantRepoScope(String)
+  SetGrantTtl(KeyPresetTtl)
+  SubmitCreateGrant
+  GrantCreated(ApiOutcome[CredGrant])
+  ToggleGrantEnabled(CredGrant)
+  GrantToggled(Int64, ApiOutcome[CredGrant])
+  DeleteGrant(Int64)
+  GrantDeleted(Int64, ApiOutcome[Bool])
   // Admin: users
   UsersLoaded(ApiOutcome[Array[UserInfo]])
   SetUserFormUsername(String)
@@ -534,7 +583,30 @@ fn sync_share_form_defaults(model : Model) -> Model {
   } else {
     sf.recipient_user_id_str
   }
-  if next_cred == sf.cred_id_str && next_user == sf.recipient_user_id_str {
+  let gf = model.grant_form
+  let next_grant_cred = if gf.cred_id_str.is_empty() && shareable.length() > 0 {
+    shareable[0].id.to_string()
+  } else {
+    gf.cred_id_str
+  }
+  let next_grant_user = if gf.grantee_user_id_str.is_empty() &&
+    model.users.length() > 0 {
+    let mut chosen = model.users[0].id.to_string()
+    // Prefer first enabled non-admin member (e.g. zoomgod) for member grant!
+    for u in model.users {
+      if u.enabled && u.role != "admin" {
+        chosen = u.id.to_string()
+        break
+      }
+    }
+    chosen
+  } else {
+    gf.grantee_user_id_str
+  }
+  if next_cred == sf.cred_id_str &&
+    next_user == sf.recipient_user_id_str &&
+    next_grant_cred == gf.cred_id_str &&
+    next_grant_user == gf.grantee_user_id_str {
     model
   } else {
     {
@@ -543,6 +615,11 @@ fn sync_share_form_defaults(model : Model) -> Model {
         ..sf,
         cred_id_str: next_cred,
         recipient_user_id_str: next_user,
+      },
+      grant_form: {
+        ..gf,
+        cred_id_str: next_grant_cred,
+        grantee_user_id_str: next_grant_user,
       },
     }
   }
@@ -558,6 +635,7 @@ fn load_after_auth_cmds(
     api_get_events(50, res => emit(EventsLoaded(res))),
     api_get_keys(res => emit(KeysLoaded(res))),
     api_get_upstream_creds(res => emit(CredsLoaded(res))),
+    api_get_cred_grants(res => emit(GrantsLoaded(res))),
   ]
   if is_admin {
     cmds.push(api_get_users(res => emit(UsersLoaded(res))))
@@ -579,12 +657,17 @@ fn refresh_tab_cmds(
         api_get_events(50, res => emit(EventsLoaded(res))),
       ])
     TabKeys => api_get_keys(res => emit(KeysLoaded(res)))
-    TabCreds => api_get_upstream_creds(res => emit(CredsLoaded(res)))
+    TabCreds =>
+      @cmd.batch([
+        api_get_upstream_creds(res => emit(CredsLoaded(res))),
+        api_get_cred_grants(res => emit(GrantsLoaded(res))),
+      ])
     TabAdmin =>
       if is_admin {
         @cmd.batch([
           api_get_users(res => emit(UsersLoaded(res))),
           api_get_upstream_creds(res => emit(CredsLoaded(res))),
+          api_get_cred_grants(res => emit(GrantsLoaded(res))),
           api_get_settings(res => emit(SettingsLoaded(res))),
           api_get_keys(res => emit(KeysLoaded(res))),
         ])
@@ -1408,14 +1491,14 @@ pub fn update(
         let r = sf.share_registry.trim().to_owned().to_lower()
         if r.is_empty() { "ghcr.io" } else { r }
       }
-      let repo = sf.share_repository.trim().to_owned().trim(chars="/").to_owned()
-      if repo.is_empty() || !repo.contains_char('/') {
+      let repo = sf.share_repository.trim().to_owned()
+      if repo.is_empty() || repo == "*" || !repo.contains_char('/') {
         return (
           {
             ..model,
             share_form: {
               ..sf,
-              error: "请输入精确仓库路径（例如 org/private-app）",
+              error: "请输入授权仓库范围（例如 gameomen/* 或 gameomen/app1,gameomen/app2，禁止填 *）",
             },
           },
           @cmd.none,
@@ -1481,6 +1564,203 @@ pub fn update(
         },
         @cmd.none,
       )
+    // Member credential grants
+    GrantsLoaded(ApiOk(grants)) =>
+      ({ ..model, grants, loading_grants: false, grants_error: "" }, @cmd.none)
+    GrantsLoaded(ApiUnauthorized(err)) => handle_session_expired(model, err)
+    GrantsLoaded(ApiErr(_, err)) =>
+      ({ ..model, loading_grants: false, grants_error: err }, @cmd.none)
+    SetGrantCredId(v) =>
+      (
+        { ..model, grant_form: { ..model.grant_form, cred_id_str: v, error: "" } },
+        @cmd.none,
+      )
+    SetGrantGranteeUserId(v) =>
+      (
+        {
+          ..model,
+          grant_form: {
+            ..model.grant_form,
+            grantee_user_id_str: v,
+            error: "",
+          },
+        },
+        @cmd.none,
+      )
+    SetGrantRegistry(v) =>
+      (
+        { ..model, grant_form: { ..model.grant_form, registry: v, error: "" } },
+        @cmd.none,
+      )
+    SetGrantRepoScope(v) =>
+      (
+        {
+          ..model,
+          grant_form: { ..model.grant_form, repo_scope: v, error: "" },
+        },
+        @cmd.none,
+      )
+    SetGrantTtl(ttl) =>
+      (
+        {
+          ..model,
+          grant_form: { ..model.grant_form, ttl_preset: ttl, error: "" },
+        },
+        @cmd.none,
+      )
+    SubmitCreateGrant => {
+      let gf = model.grant_form
+      if gf.submitting {
+        return (model, @cmd.none)
+      }
+      let cred_id = match parse_i64_str(gf.cred_id_str) {
+        Some(id) if id > 0L => id
+        _ =>
+          return (
+            {
+              ..model,
+              grant_form: {
+                ..gf,
+                error: "请先选择管理员已配置的 GHCR 私有仓库 PAT",
+              },
+            },
+            @cmd.none,
+          )
+      }
+      let grantee_uid = match parse_i64_str(gf.grantee_user_id_str) {
+        Some(id) if id > 0L => id
+        _ =>
+          return (
+            { ..model, grant_form: { ..gf, error: "请选择要授权的成员" } },
+            @cmd.none,
+          )
+      }
+      let reg = {
+        let r = gf.registry.trim().to_owned().to_lower()
+        if r.is_empty() { "ghcr.io" } else { r }
+      }
+      let scope = gf.repo_scope.trim().to_owned()
+      if scope.is_empty() || scope == "*" || !scope.contains_char('/') {
+        return (
+          {
+            ..model,
+            grant_form: {
+              ..gf,
+              error: "请输入授权范围（例如 gameomen/* 或 gameomen/server,gameomen/agent，禁止单独填 *）",
+            },
+          },
+          @cmd.none,
+        )
+      }
+      let payload = encode_create_cred_grant_payload(
+        upstream_cred_id=cred_id,
+        grantee_user_id=grantee_uid,
+        registry=reg,
+        repo_scope=scope,
+        expires_in_seconds=preset_ttl_seconds(gf.ttl_preset),
+      )
+      (
+        { ..model, grant_form: { ..gf, submitting: true, error: "" } },
+        api_create_cred_grant(
+          current_csrf(model),
+          payload,
+          res => emit(GrantCreated(res)),
+        ),
+      )
+    }
+    GrantCreated(ApiOk(grant)) => {
+      let next_grants : Array[CredGrant] = [grant]
+      for g in model.grants {
+        if g.id != grant.id {
+          next_grants.push(g)
+        }
+      }
+      let m1 = {
+        ..model,
+        grants: next_grants,
+        grant_form: {
+          ..model.grant_form,
+          repo_scope: "",
+          submitting: false,
+          error: "",
+        },
+      }
+      push_toast(
+        m1,
+        ToastSuccess,
+        "已授予成员「\{grant.grantee_username}」拉取 \{grant.registry}/\{grant.repo_scope} 权限",
+        emit,
+      )
+    }
+    GrantCreated(ApiUnauthorized(err)) => handle_session_expired(model, err)
+    GrantCreated(ApiErr(_, err)) =>
+      (
+        {
+          ..model,
+          grant_form: { ..model.grant_form, submitting: false, error: err },
+        },
+        @cmd.none,
+      )
+    ToggleGrantEnabled(grant) =>
+      (
+        { ..model, grant_action_busy_id: Some(grant.id) },
+        api_patch_cred_grant(
+          current_csrf(model),
+          grant.id,
+          !grant.enabled,
+          res => emit(GrantToggled(grant.id, res)),
+        ),
+      )
+    GrantToggled(_, ApiOk(updated)) => {
+      let next : Array[CredGrant] = []
+      for g in model.grants {
+        if g.id == updated.id {
+          next.push(updated)
+        } else {
+          next.push(g)
+        }
+      }
+      let m1 = { ..model, grants: next, grant_action_busy_id: None }
+      push_toast(
+        m1,
+        ToastSuccess,
+        if updated.enabled {
+          "已恢复「\{updated.grantee_username}」的私仓授权"
+        } else {
+          "已暂停「\{updated.grantee_username}」的私仓授权（旧 Token 即时失效）"
+        },
+        emit,
+      )
+    }
+    GrantToggled(_, ApiUnauthorized(err)) => handle_session_expired(model, err)
+    GrantToggled(_, ApiErr(_, err)) => {
+      let m1 = { ..model, grant_action_busy_id: None }
+      push_toast(m1, ToastError, err, emit)
+    }
+    DeleteGrant(gid) =>
+      (
+        { ..model, grant_action_busy_id: Some(gid) },
+        api_delete_cred_grant(
+          current_csrf(model),
+          gid,
+          res => emit(GrantDeleted(gid, res)),
+        ),
+      )
+    GrantDeleted(gid, ApiOk(_)) => {
+      let next : Array[CredGrant] = []
+      for g in model.grants {
+        if g.id != gid {
+          next.push(g)
+        }
+      }
+      let m1 = { ..model, grants: next, grant_action_busy_id: None }
+      push_toast(m1, ToastSuccess, "已撤销该成员私仓授权", emit)
+    }
+    GrantDeleted(_, ApiUnauthorized(err)) => handle_session_expired(model, err)
+    GrantDeleted(_, ApiErr(_, err)) => {
+      let m1 = { ..model, grant_action_busy_id: None }
+      push_toast(m1, ToastError, err, emit)
+    }
     // Admin: Users
     UsersLoaded(ApiOk(users)) =>
       (

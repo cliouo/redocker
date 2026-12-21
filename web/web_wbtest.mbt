@@ -463,7 +463,38 @@ test "TEA update transitions cover auth boot, admin guard, key creation modal, a
     SubmitShareWizard,
     emit,
   )
-  @test.assert_eq(ms1.share_form.error.contains("org/private-app"), true)
+  @test.assert_eq(ms1.share_form.error.contains("gameomen/*"), true)
+
+  // 8b. Member grant form rejects bare "*" and accepts "gameomen/*"
+  let (mg_bad, _) = update(
+    {
+      ..mc1,
+      grant_form: {
+        ..mc1.grant_form,
+        cred_id_str: "5",
+        grantee_user_id_str: "2",
+        repo_scope: "*",
+      },
+    },
+    SubmitCreateGrant,
+    emit,
+  )
+  @test.assert_eq(mg_bad.grant_form.error.contains("禁止单独填 *"), true)
+  let (mg_ok, _) = update(
+    {
+      ..mc1,
+      grant_form: {
+        ..mc1.grant_form,
+        cred_id_str: "5",
+        grantee_user_id_str: "2",
+        repo_scope: "gameomen/*",
+      },
+    },
+    SubmitCreateGrant,
+    emit,
+  )
+  @test.assert_eq(mg_ok.grant_form.submitting, true)
+  @test.assert_eq(mg_ok.grant_form.error, "")
 
   // 9. Password mismatch validation
   let (mp1, _) = update(

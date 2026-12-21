@@ -108,6 +108,247 @@ pub fn view_password_change_form(
 }
 
 ///|
+fn view_member_grants_panel(
+  model : Model,
+  base_domain : String,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
+  let gf = model.grant_form
+  let domain_preview = if base_domain.is_empty() {
+    "mirror.example.com"
+  } else {
+    base_domain
+  }
+  let grant_reg_preview = if gf.registry.trim().is_empty() {
+    "ghcr.io"
+  } else {
+    gf.registry.trim().to_owned()
+  }
+  let grant_scope_preview = if gf.repo_scope.trim().is_empty() {
+    "gameomen/gameomen-server"
+  } else {
+    gf.repo_scope.trim().to_owned()
+  }
+  let shareable_creds = admin_shareable_creds(model)
+  let cred_options : Array[@html.Html] = []
+  if shareable_creds.is_empty() {
+    cred_options.push(
+      @html.option(value="", selected=true, "暂无可用 GHCR PAT，请先添加"),
+    )
+  } else {
+    for c in shareable_creds {
+      let id_s = c.id.to_string()
+      let scope_s = if c.repo_prefix.is_empty() { "*" } else { c.repo_prefix }
+      cred_options.push(
+        @html.option(
+          value=id_s,
+          selected=gf.cred_id_str == id_s,
+          "\{c.name} (\{c.upstream_username} · \{c.registry}/\{scope_s})",
+        ),
+      )
+    }
+  }
+  let user_options : Array[@html.Html] = []
+  if model.users.is_empty() {
+    user_options.push(@html.option(value="", selected=true, "暂无可用成员"))
+  } else {
+    for u in model.users {
+      let id_s = u.id.to_string()
+      let status_s = if u.enabled { "" } else { " [已禁用]" }
+      user_options.push(
+        @html.option(
+          value=id_s,
+          selected=gf.grantee_user_id_str == id_s,
+          "\{u.username} (\{role_label(u.role)})\{status_s}",
+        ),
+      )
+    }
+  }
+  let grant_rows : Array[@html.Html] = []
+  for g in model.grants {
+    let busy = model.grant_action_busy_id == Some(g.id)
+    let exp_text = match g.expires_at {
+      Some(ts) => format_timestamp_short(ts)
+      None => "永久有效"
+    }
+    grant_rows.push(
+      @html.tr([
+        @html.th(scope=Row, class="cell-primary", g.grantee_username),
+        @html.td(
+          @html.code(class="mono-text", "\{g.registry}/\{g.repo_scope}"),
+        ),
+        @html.td(
+          if g.cred_name.is_empty() {
+            "#\{g.upstream_cred_id}"
+          } else {
+            g.cred_name
+          },
+        ),
+        @html.td(class="mono-num", exp_text),
+        @html.td(
+          @html.span(
+            class=if g.enabled { "pill pill-ok" } else { "pill pill-danger" },
+            if g.enabled { "生效中" } else { "已暂停" },
+          ),
+        ),
+        @html.td(
+          @html.div(class="cell-actions", [
+            @html.button(
+              type_="button",
+              class="btn btn-secondary btn-sm",
+              disabled=busy,
+              on_click=emit(ToggleGrantEnabled(g)),
+              if g.enabled { "暂停" } else { "恢复" },
+            ),
+            @html.button(
+              type_="button",
+              class="btn btn-danger-ghost btn-sm",
+              disabled=busy,
+              on_click=emit(DeleteGrant(g.id)),
+              "撤销",
+            ),
+          ]),
+        ),
+      ]),
+    )
+  }
+
+  @html.section(class="panel panel-accent", [
+    @html.div(class="panel-header panel-header-wrap", [
+      @html.div([
+        @html.div(class="panel-title-row", [
+          @html.h2(class="panel-title", "成员私仓授权（免配 PAT）"),
+          @html.span(class="pill pill-ok", "推荐 · 支持 org/*"),
+        ]),
+        @html.p(
+          class="panel-desc",
+          "把管理员的 GHCR PAT 按组织（如 gameomen/*）或仓库白名单直接授权给成员，成员无需配置 PAT，用自己的个人 docker login 即可同时拉取公开镜像与授权私仓",
+        ),
+      ]),
+    ]),
+    @html.form(
+      class="form-stack",
+      on_submit=emit(SubmitCreateGrant),
+      [
+        @html.div(class="form-grid-2", [
+          @html.div(class="field", [
+            @html.label(
+              for_="grant-cred",
+              class="field-label",
+              "1. 选择管理员 GHCR PAT",
+            ),
+            @html.select(
+              id="grant-cred",
+              name="grant_cred_id",
+              class="input",
+              disabled=shareable_creds.is_empty(),
+              on_change=emit.map(v => SetGrantCredId(v)),
+              cred_options,
+            ),
+          ]),
+          @html.div(class="field", [
+            @html.label(for_="grant-user", class="field-label", "2. 授权给成员"),
+            @html.select(
+              id="grant-user",
+              name="grant_user_id",
+              class="input",
+              disabled=model.users.is_empty(),
+              on_change=emit.map(v => SetGrantGranteeUserId(v)),
+              user_options,
+            ),
+          ]),
+        ]),
+        @html.div(class="form-grid-2", [
+          @html.div(class="field", [
+            @html.label(
+              for_="grant-registry",
+              class="field-label",
+              "3. 镜像仓库域名",
+            ),
+            @html.input(
+              id="grant-registry",
+              name="grant_registry",
+              input_type=Text,
+              class="input mono-text",
+              value=gf.registry,
+              placeholder="ghcr.io",
+              required=true,
+              on_input=emit.map(v => SetGrantRegistry(v)),
+              attrs=@html.Attrs::build().spellcheck(false).autocapitalize("none"),
+            ),
+          ]),
+          @html.div(class="field", [
+            @html.label(
+              for_="grant-scope",
+              class="field-label",
+              "授权范围（org/* 或逗号分隔多仓库）",
+            ),
+            @html.input(
+              id="grant-scope",
+              name="grant_repo_scope",
+              input_type=Text,
+              class="input mono-text",
+              value=gf.repo_scope,
+              placeholder="例如：gameomen/* 或 gameomen/server,gameomen/agent",
+              required=true,
+              on_input=emit.map(v => SetGrantRepoScope(v)),
+              attrs=@html.Attrs::build().spellcheck(false).autocapitalize("none"),
+            ),
+          ]),
+        ]),
+        @html.div(class="field", [
+          @html.span(class="field-label", "4. 授权有效期（默认永久，随时可一键撤销）"),
+          view_ttl_presets(gf.ttl_preset, p => emit(SetGrantTtl(p))),
+        ]),
+        @html.div(class="share-preview-strip", [
+          @html.span(class="share-preview-label", "成员拉取示例"),
+          @html.code(
+            class="mono-text",
+            "docker pull \{domain_preview}/\{grant_reg_preview}/\{grant_scope_preview}:latest",
+          ),
+        ]),
+        if !gf.error.is_empty() {
+          @html.div(
+            class="alert alert-danger",
+            attrs=@html.Attrs::build().role("alert"),
+            gf.error,
+          )
+        } else {
+          @html.nothing
+        },
+        @html.div(class="form-actions", [
+          @html.button(
+            type_="submit",
+            class="btn btn-primary",
+            disabled=gf.submitting || shareable_creds.is_empty(),
+            if gf.submitting { "正在授权…" } else { "授予成员私仓权限" },
+          ),
+        ]),
+      ],
+    ),
+    if !grant_rows.is_empty() {
+      @html.div(class="table-wrap", [
+        @html.table(class="data-table", [
+          @html.thead(
+            @html.tr([
+              @html.th(scope=Col, "成员"),
+              @html.th(scope=Col, "授权范围"),
+              @html.th(scope=Col, "绑定 PAT"),
+              @html.th(scope=Col, "有效期"),
+              @html.th(scope=Col, "状态"),
+              @html.th(scope=Col, "操作"),
+            ]),
+          ),
+          @html.tbody(grant_rows),
+        ]),
+      ])
+    } else {
+      @html.nothing
+    },
+  ])
+}
+
+///|
 fn view_share_wizard(
   model : Model,
   base_domain : String,
@@ -171,12 +412,12 @@ fn view_share_wizard(
     @html.div(class="panel-header panel-header-wrap", [
       @html.div([
         @html.div(class="panel-title-row", [
-          @html.h2(class="panel-title", "单仓库私仓分享向导"),
+          @html.h2(class="panel-title", "独立受限私仓分享向导"),
           @html.span(class="pill pill-share", "kind: share"),
         ]),
         @html.p(
           class="panel-desc",
-          "绑定管理员的 GHCR PAT 并将拉取范围严格锁定到单个仓库，接收者绝不会接触到原始 PAT",
+          "签发独立临时 docker login 凭证并严格锁定到指定组织（org/*）或仓库白名单，适合临时外部机器使用，绝不暴露原始 PAT",
         ),
       ]),
       if shareable_creds.is_empty() {
@@ -245,7 +486,7 @@ fn view_share_wizard(
             @html.label(
               for_="share-repo",
               class="field-label",
-              "精确仓库路径 (org/repo)",
+              "授权仓库范围（org/* 或逗号多仓库）",
             ),
             @html.input(
               id="share-repo",
@@ -253,7 +494,7 @@ fn view_share_wizard(
               input_type=Text,
               class="input mono-text",
               value=sf.share_repository,
-              placeholder="例如：my-org/private-app",
+              placeholder="例如：gameomen/* 或 gameomen/server,gameomen/agent",
               required=true,
               on_input=emit.map(v => SetShareRepository(v)),
               attrs=@html.Attrs::build().spellcheck(false).autocapitalize("none"),
@@ -309,7 +550,7 @@ fn view_share_wizard(
             type_="submit",
             class="btn btn-primary",
             disabled=sf.submitting || shareable_creds.is_empty(),
-            if sf.submitting { "正在签发分享凭证…" } else { "签发单仓库分享凭证" },
+            if sf.submitting { "正在签发分享凭证…" } else { "签发受限分享凭证" },
           ),
         ]),
       ],
@@ -656,10 +897,11 @@ pub fn view_admin_tab(
         @html.h1(class="page-title", "管理中心"),
         @html.p(
           class="page-subtitle",
-          "单仓库受限私仓分享、成员配额管理、系统上游白名单与安全设置",
+          "成员私仓授权、独立受限分享、成员配额管理、系统上游白名单与安全设置",
         ),
       ]),
     ]),
+    view_member_grants_panel(model, base_domain, emit),
     view_share_wizard(model, base_domain, emit),
     view_users_panel(model, emit),
     @html.div(class="admin-bottom-grid", [

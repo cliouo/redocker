@@ -10,6 +10,7 @@ pub(all) struct TokenRecord {
   key_version : Int32
   cred_id : Int64?
   cred_version : Int32?
+  grant_id : Int64?
   host_mode : @core.HostMode
   registry : String
   allowed_repos : Array[String]
@@ -207,6 +208,33 @@ pub fn TokenStore::validate(
     }
     None => ()
   }
+  // 4. Live member credential grant check (when token uses an admin-to-member grant)
+  match rec.grant_id {
+    Some(gid) => {
+      let grant = match db.get_cred_grant_by_id(gid) {
+        Err(e) => return DbError(e.to_string())
+        Ok(None) => {
+          self.entries.remove(key_hash)
+          return Revoked("credential grant no longer exists")
+        }
+        Ok(Some(g)) => g
+      }
+      if !grant.enabled ||
+        grant.revoked_at is Some(_) ||
+        grant.grantee_user_id != rec.user_id {
+        self.entries.remove(key_hash)
+        return Revoked("credential grant disabled or revoked")
+      }
+      match grant.expires_at {
+        Some(exp) if exp <= now => {
+          self.entries.remove(key_hash)
+          return Revoked("credential grant expired")
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
   Valid(rec)
 }
 
@@ -244,6 +272,20 @@ pub fn TokenStore::evict_cred(self : TokenStore, cred_id : Int64) -> Unit {
   let remove : Array[String] = []
   for k, rec in self.entries {
     if rec.cred_id == Some(cred_id) {
+      remove.push(k)
+    }
+  }
+  for k in remove {
+    self.entries.remove(k)
+  }
+}
+
+///|
+/// Immediately evicts all in-memory tokens issued via `grant_id`.
+pub fn TokenStore::evict_grant(self : TokenStore, grant_id : Int64) -> Unit {
+  let remove : Array[String] = []
+  for k, rec in self.entries {
+    if rec.grant_id == Some(grant_id) {
       remove.push(k)
     }
   }

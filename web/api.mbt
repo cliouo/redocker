@@ -356,6 +356,70 @@ pub fn api_test_upstream_cred(
   )
 }
 
+///|
+pub fn api_get_cred_grants(
+  on_done : (ApiOutcome[Array[CredGrant]]) -> @cmd.Cmd,
+) -> @cmd.Cmd {
+  api_request(
+    "GET",
+    "/api/cred-grants",
+    "",
+    "",
+    decode_cred_grants_list,
+    on_done,
+  )
+}
+
+///|
+pub fn api_create_cred_grant(
+  csrf_token : String,
+  payload_json : String,
+  on_done : (ApiOutcome[CredGrant]) -> @cmd.Cmd,
+) -> @cmd.Cmd {
+  api_request(
+    "POST",
+    "/api/cred-grants",
+    payload_json,
+    csrf_token,
+    decode_cred_grant_wrapper,
+    on_done,
+  )
+}
+
+///|
+pub fn api_patch_cred_grant(
+  csrf_token : String,
+  grant_id : Int64,
+  enabled : Bool,
+  on_done : (ApiOutcome[CredGrant]) -> @cmd.Cmd,
+) -> @cmd.Cmd {
+  let payload = Json::object(Map([("enabled", Json::boolean(enabled))])).stringify()
+  api_request(
+    "PATCH",
+    "/api/cred-grants/\{encode_path_id(grant_id)}",
+    payload,
+    csrf_token,
+    decode_cred_grant_wrapper,
+    on_done,
+  )
+}
+
+///|
+pub fn api_delete_cred_grant(
+  csrf_token : String,
+  grant_id : Int64,
+  on_done : (ApiOutcome[Bool]) -> @cmd.Cmd,
+) -> @cmd.Cmd {
+  api_request(
+    "DELETE",
+    "/api/cred-grants/\{encode_path_id(grant_id)}",
+    "",
+    csrf_token,
+    decode_ok_flag,
+    on_done,
+  )
+}
+
 // ============================================================================
 // 5. Admin-only Endpoints
 // ============================================================================

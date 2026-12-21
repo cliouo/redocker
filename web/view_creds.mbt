@@ -113,6 +113,36 @@ pub fn view_creds_tab(model : Model, emit : @cmd.Emit[Msg]) -> @html.Html {
   for c in model.creds {
     cred_cards.push(view_cred_card(model, c, is_admin, emit))
   }
+  let my_uid = match model.session {
+    Some(s) => s.user.id
+    None => -1L
+  }
+  let my_grant_cards : Array[@html.Html] = []
+  for g in model.grants {
+    if g.grantee_user_id == my_uid {
+      let exp_s = match g.expires_at {
+        Some(ts) => "有效期至 \{format_timestamp_short(ts)}"
+        None => "永久有效"
+      }
+      my_grant_cards.push(
+        @html.article(class="cred-card", [
+          @html.div(class="cred-card-top", [
+            @html.div(class="cred-card-title-group", [
+              @html.code(class="mono-text", "\{g.registry}/\{g.repo_scope}"),
+              @html.span(
+                class=if g.enabled { "pill pill-ok" } else { "pill pill-danger" },
+                if g.enabled { "生效中 · \{exp_s}" } else { "已暂停" },
+              ),
+            ]),
+          ]),
+          @html.p(
+            class="panel-desc",
+            "由管理员「\{g.granted_by_username}」直接授权，无需配置 PAT，使用你的个人 docker login 即可直接拉取该范围全部私有镜像。",
+          ),
+        ]),
+      )
+    }
+  }
 
   @html.div(class="page-stack", [
     @html.div(class="page-header", [
@@ -120,10 +150,26 @@ pub fn view_creds_tab(model : Model, emit : @cmd.Emit[Msg]) -> @html.Html {
         @html.h1(class="page-title", "我的私有仓库 Key（GHCR）"),
         @html.p(
           class="page-subtitle",
-          "托管加密的 GitHub Classic PAT，使你的个人登录凭证或受限私仓分享 Key 可安全拉取私有 GHCR 镜像",
+          "托管加密的 GitHub Classic PAT，或查看管理员直接授予你的私仓拉取权限",
         ),
       ]),
     ]),
+    if !my_grant_cards.is_empty() {
+      @html.section(class="panel panel-accent", [
+        @html.div(class="panel-header", [
+          @html.div([
+            @html.h2(class="panel-title", "管理员授予我的私仓权限"),
+            @html.p(
+              class="panel-desc",
+              "以下私有仓库范围已直接授权给你的账号，无需再配置 GHCR Key",
+            ),
+          ]),
+        ]),
+        @html.div(class="key-list", my_grant_cards),
+      ])
+    } else {
+      @html.nothing
+    },
     @html.div(class="alert alert-info", [
       @html.strong("安全说明："),
       @html.text(
