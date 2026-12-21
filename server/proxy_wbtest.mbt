@@ -1017,9 +1017,82 @@ async test "proxy e2e: full protocol, isolation, redirect leak guard, revocation
     let ck_after = db.get_access_key_by_id(chunk_quota_key.id).unwrap().unwrap()
     assert_true(ck_after.used_bytes <= 100000L)
     assert_eq(ck_after.reserved_bytes, 0L)
+    // ---- Test 1b: Public landing page (/), /llms.txt, /robots.txt ----
+    let (land_res, land_body) = raw_http_request(
+      proxy_port,
+      Get,
+      "/",
+      headers=Map([(@http.CaseInsensitiveString("Host"), apex_host)]),
+    )
+    assert_eq(land_res.code, 200)
+    assert_eq(
+      land_res.headers
+      .get(@http.CaseInsensitiveString("X-Robots-Tag"))
+      .unwrap_or(""),
+      "noindex, nofollow",
+    )
+    let land_text = @utf8.decode_lossy(land_body[:])
+    assert_true(land_text.contains("registry-mirrors"))
+    assert_true(land_text.contains("/llms.txt"))
+    let (llms_res, llms_body) = raw_http_request(
+      proxy_port,
+      Get,
+      "/llms.txt",
+      headers=Map([(@http.CaseInsensitiveString("Host"), apex_host)]),
+    )
+    assert_eq(llms_res.code, 200)
+    assert_eq(
+      llms_res.headers
+      .get(@http.CaseInsensitiveString("X-Robots-Tag"))
+      .unwrap_or(""),
+      "noindex, nofollow",
+    )
+    assert_true(@utf8.decode_lossy(llms_body[:]).contains("ghcr-<slug>"))
+    let (adm_llms_res, _) = raw_http_request(
+      proxy_port,
+      Get,
+      "/llms.txt",
+      headers=Map([(@http.CaseInsensitiveString("Host"), admin_host)]),
+    )
+    assert_eq(adm_llms_res.code, 200)
+    let (rob_res, rob_body) = raw_http_request(
+      proxy_port,
+      Get,
+      "/robots.txt",
+      headers=Map([(@http.CaseInsensitiveString("Host"), apex_host)]),
+    )
+    assert_eq(rob_res.code, 200)
+    assert_eq(@utf8.decode_lossy(rob_body[:]), robots_txt_body)
+    let (m_root_res, _) = raw_http_request(
+      proxy_port,
+      Get,
+      "/",
+      headers=Map([(@http.CaseInsensitiveString("Host"), "m-pub." + apex_host)]),
+    )
+    assert_eq(m_root_res.code, 404)
     // ---- Global invariant: ZERO Authorization or Cookie leaks to CDN ----
     assert_true(cdn_requests > 0)
     assert_eq(cdn_leaked_auth, 0)
     assert_eq(cdn_leaked_cookie, 0)
   })
+}
+
+///|
+test "landing html and llms.txt rendering" {
+  let html = render_landing_html("docker.mirror.example.com", ["custom.reg.io"])
+  assert_true(html.contains("docker.mirror.example.com"))
+  assert_true(html.contains("https://admin.docker.mirror.example.com"))
+  assert_true(html.contains("registry-mirrors"))
+  assert_true(html.contains("ghcr-&lt;slug&gt;.docker.mirror.example.com"))
+  assert_true(html.contains("custom.reg.io"))
+  assert_true(html.contains("noindex, nofollow"))
+  let escaped = render_landing_html("a<b&c>.test", [])
+  assert_true(escaped.contains("a&lt;b&amp;c&gt;.test"))
+  assert_true(!escaped.contains("a<b&c>.test"))
+  let llms = render_llms_txt("docker.mirror.example.com", ["custom.reg.io"])
+  assert_true(llms.contains("https://docker.mirror.example.com"))
+  assert_true(llms.contains("https://admin.docker.mirror.example.com"))
+  assert_true(llms.contains("registry-mirrors"))
+  assert_true(llms.contains("ghcr-<slug>.docker.mirror.example.com"))
+  assert_true(llms.contains("custom.reg.io"))
 }

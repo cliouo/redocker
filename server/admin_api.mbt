@@ -3444,6 +3444,31 @@ pub async fn handle_admin_request(
         "application/javascript; charset=utf-8",
         @utf8.encode(app_js[:]),
       )
+    "/llms.txt" => {
+      let body = render_llms_txt(
+        state.config.base_domain,
+        state.extra_registries,
+      )
+      send_admin_bytes(
+        conn,
+        is_head,
+        is_https,
+        false,
+        200,
+        "text/plain; charset=utf-8",
+        @utf8.encode(body[:]),
+      )
+    }
+    "/robots.txt" =>
+      send_admin_bytes(
+        conn,
+        is_head,
+        is_https,
+        false,
+        200,
+        "text/plain; charset=utf-8",
+        @utf8.encode(robots_txt_body[:]),
+      )
     "/favicon.ico" =>
       send_admin_bytes(
         conn,
