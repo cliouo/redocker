@@ -2055,6 +2055,61 @@ pub async fn handle_request(
     }
     Apex | MirrorSubdomain(_) | PassthroughSubdomain(_) => ()
   }
+  if host_mode is Apex && (req.meth is (Get | Head)) {
+    if pathname == "/" {
+      let html = render_landing_html(
+        state.config.base_domain,
+        state.extra_registries,
+      )
+      send_bytes_response(
+        conn,
+        is_head,
+        200,
+        "text/html; charset=utf-8",
+        @utf8.encode(html[:]),
+        extra=[
+          ("X-Content-Type-Options", "nosniff"),
+          ("X-Frame-Options", "DENY"),
+          ("X-Robots-Tag", "noindex, nofollow"),
+          ("Cache-Control", "public, max-age=300"),
+        ],
+      )
+      return
+    }
+    if pathname == "/llms.txt" {
+      let body = render_llms_txt(
+        state.config.base_domain,
+        state.extra_registries,
+      )
+      send_bytes_response(
+        conn,
+        is_head,
+        200,
+        "text/plain; charset=utf-8",
+        @utf8.encode(body[:]),
+        extra=[
+          ("X-Content-Type-Options", "nosniff"),
+          ("X-Robots-Tag", "noindex, nofollow"),
+          ("Cache-Control", "public, max-age=300"),
+        ],
+      )
+      return
+    }
+    if pathname == "/robots.txt" {
+      send_bytes_response(
+        conn,
+        is_head,
+        200,
+        "text/plain; charset=utf-8",
+        @utf8.encode(robots_txt_body[:]),
+        extra=[
+          ("X-Content-Type-Options", "nosniff"),
+          ("Cache-Control", "public, max-age=3600"),
+        ],
+      )
+      return
+    }
+  }
   if pathname == "/" {
     send_minimal_404(conn, is_head)
     return

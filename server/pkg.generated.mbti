@@ -62,9 +62,15 @@ pub fn random_token_b64url(Int32) -> String raise CryptoError
 
 pub fn redact_url_for_log(String) -> String
 
+pub fn render_landing_html(String, Array[String]) -> String
+
+pub fn render_llms_txt(String, Array[String]) -> String
+
 pub async fn resolve_and_validate_addr(ParsedUrl, allow_private_upstream? : Bool) -> Result[@socket.Addr, SsrfError]
 
 pub fn resolve_redirect_url(ParsedUrl, String, allow_private_upstream? : Bool) -> Result[ParsedUrl, SsrfError]
+
+pub let robots_txt_body : String
 
 pub let styles_css : String
 
